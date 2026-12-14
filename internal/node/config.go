@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/wargasipil/san_vpn/internal/invite"
 	"github.com/wargasipil/san_vpn/internal/wire"
@@ -35,6 +36,30 @@ type Config struct {
 	// Headers are added to every request to the relay, for fronts that want
 	// their own credentials (a private dev tunnel's X-Tunnel-Authorization).
 	Headers map[string]string `json:"headers,omitempty"`
+	// Idle makes `up` on demand (Options.Idle): `up --idle 5m` keeps it
+	// here, so the profile stays on demand across restarts. Zero, the
+	// default, keeps the relay connection open all the time.
+	Idle Duration `json:"idle,omitempty"`
+	// IdlePoll is how often a sleeping node asks the relay whether anyone
+	// wants it (Options.Poll); zero means DefaultPoll.
+	IdlePoll Duration `json:"idle_poll,omitempty"`
+}
+
+// Duration is a time.Duration that reads and writes as "5m0s" in the
+// node's file.
+type Duration time.Duration
+
+// MarshalText writes the duration as time.Duration prints it.
+func (d Duration) MarshalText() ([]byte, error) { return []byte(time.Duration(d).String()), nil }
+
+// UnmarshalText reads what MarshalText wrote, or any time.ParseDuration form.
+func (d *Duration) UnmarshalText(b []byte) error {
+	v, err := time.ParseDuration(string(b))
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
 }
 
 // Prefix is the node's address with the network's length, as the interface

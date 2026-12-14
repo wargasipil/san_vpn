@@ -157,13 +157,18 @@ func Lock(path string) (unlock func(), err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
-	deadline := time.Now().Add(lockWait)
+	start := time.Now()
+	deadline := start.Add(lockWait)
 	for {
 		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			_, _ = f.WriteString(strconv.Itoa(os.Getpid()))
 			_ = f.Close()
 			return func() { _ = os.Remove(lock) }, nil
+		}
+		if deletePending(err, start) {
+			time.Sleep(20 * time.Millisecond)
+			continue
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("lock %s: %w", path, err)
@@ -177,4 +182,18 @@ func Lock(path string) (unlock func(), err error) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// lockDeletePending is how long Lock retries "access denied" on Windows.
+const lockDeletePending = time.Second
+
+// deletePending reports whether err is worth another try. On Windows,
+// creating the lock file right after the last holder removed it has failed
+// with "access denied" once in the tests (relay.json.lock, between a join and
+// the next invite): a file whose delete is still pending, as when an
+// antivirus has the old one open, fails that way. Such a state clears within
+// milliseconds; a real permission problem does not, and is reported after
+// lockDeletePending.
+func deletePending(err error, since time.Time) bool {
+	return runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) && time.Since(since) < lockDeletePending
 }

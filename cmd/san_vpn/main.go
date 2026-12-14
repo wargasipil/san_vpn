@@ -568,6 +568,9 @@ func upCommand() *cli.Command {
 			&cli.IntFlag{Name: "mtu", Value: osnet.DefaultMTU, Usage: "tunnel MTU"},
 			&cli.BoolFlag{Name: "no-firewall", Usage: "on Windows, do not add the inbound firewall rule for the other members"},
 			&cli.BoolFlag{Name: "no-dns", Usage: "do not answer or resolve the members' names (office.vpn)"},
+			&cli.DurationFlag{Name: "idle", Usage: "on demand: close the relay connection after this long without traffic, and open it again when this machine sends or another member calls (e.g. 5m; 0 stays connected). Remembered for this profile"},
+			&cli.BoolFlag{Name: "on-demand", Usage: "on demand with the default idle time, as --idle " + node.DefaultIdle.String() + "; --on-demand=false stays connected. Remembered for this profile"},
+			&cli.DurationFlag{Name: "idle-poll", Usage: "while asleep, how often to ask the relay whether another member wants this machine (default " + node.DefaultPoll.String() + "). Remembered for this profile"},
 			profileFlag(),
 		},
 		Action: runUp,
@@ -606,6 +609,16 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	log := slog.Default()
+	if changed, err := onDemandFlags(cmd, &cfg); err != nil {
+		return err
+	} else if changed {
+		if err := state.Save(filepath.Join(pdir, state.NodeFile), &cfg); err != nil {
+			return err
+		}
+	}
+	if cfg.Idle > 0 {
+		log.Info("on demand: the relay connection closes when idle and opens when needed", "idle", time.Duration(cfg.Idle), "poll", pollOf(&cfg))
+	}
 	mtu := int(cmd.Int("mtu"))
 
 	dev, err := osnet.Create(cmd.String("interface"), mtu, cfg.PrivateKey.Public())
@@ -615,7 +628,7 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 	changed := make(chan struct{}, 1)
 	namesChanged := make(chan struct{}, 1)
 	withNames := !cmd.Bool("no-dns")
-	n, err := node.New(node.Options{Config: &cfg, TUN: dev, Log: log, Names: withNames, OnChange: func() {
+	n, err := node.New(node.Options{Config: &cfg, TUN: dev, Log: log, Names: withNames, Idle: time.Duration(cfg.Idle), Poll: time.Duration(cfg.IdlePoll), OnChange: func() {
 		poke(changed)
 		poke(namesChanged)
 	}})
@@ -673,6 +686,53 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 	}
 	_ = os.Remove(statusPath)
 	return err
+}
+
+// Bounds for the on-demand flags. A shorter idle time would close and reopen
+// the connection around every pause in a session; a shorter poll would cost
+// requests for nothing.
+const (
+	minIdle = 30 * time.Second
+	minPoll = time.Second
+	maxPoll = 10 * time.Minute
+)
+
+// onDemandFlags applies up's --idle, --on-demand and --idle-poll to cfg, and
+// says whether they changed it, so it can be kept for the next start.
+func onDemandFlags(cmd *cli.Command, cfg *node.Config) (bool, error) {
+	idle, poll := cfg.Idle, cfg.IdlePoll
+	switch {
+	case cmd.IsSet("idle") && cmd.IsSet("on-demand") && cmd.Bool("on-demand") != (cmd.Duration("idle") > 0):
+		return false, errors.New("--idle and --on-demand disagree; --idle alone is enough")
+	case cmd.IsSet("idle"):
+		idle = node.Duration(cmd.Duration("idle"))
+	case cmd.IsSet("on-demand") && cmd.Bool("on-demand"):
+		if idle == 0 {
+			idle = node.Duration(node.DefaultIdle)
+		}
+	case cmd.IsSet("on-demand"):
+		idle = 0
+	}
+	if cmd.IsSet("idle-poll") {
+		poll = node.Duration(cmd.Duration("idle-poll"))
+	}
+	if idle != 0 && time.Duration(idle) < minIdle {
+		return false, fmt.Errorf("--idle %s: at least %s, or 0 to stay connected", time.Duration(idle), minIdle)
+	}
+	if poll != 0 && (time.Duration(poll) < minPoll || time.Duration(poll) > maxPoll) {
+		return false, fmt.Errorf("--idle-poll %s: between %s and %s", time.Duration(poll), minPoll, maxPoll)
+	}
+	changed := idle != cfg.Idle || poll != cfg.IdlePoll
+	cfg.Idle, cfg.IdlePoll = idle, poll
+	return changed, nil
+}
+
+// pollOf is how often a sleeping node with cfg polls.
+func pollOf(cfg *node.Config) time.Duration {
+	if cfg.IdlePoll > 0 {
+		return time.Duration(cfg.IdlePoll)
+	}
+	return node.DefaultPoll
 }
 
 func poke(c chan struct{}) {
@@ -775,9 +835,18 @@ func runStatus(_ context.Context, cmd *cli.Command) error {
 	if label != "" {
 		fmt.Fprintf(w, "profile %s  ", profile)
 	}
-	if st.Connected {
+	switch {
+	case st.Asleep:
+		fmt.Fprintf(w, "asleep (on demand) for %s: reconnects to %s when this machine sends, or when another member calls\n", ago(st.AsleepSince), st.Relay)
+		if st.LastError != "" {
+			fmt.Fprintf(w, "the relay cannot be reached right now: %s\n", st.LastError)
+		}
+	case st.Connected:
 		fmt.Fprintf(w, "connected to %s for %s\n", st.Relay, ago(st.Since))
-	} else {
+		if st.Idle > 0 {
+			fmt.Fprintf(w, "on demand: sleeps after %s without traffic; last traffic %s ago\n", st.Idle, ago(st.LastActivity))
+		}
+	default:
 		fmt.Fprintf(w, "NOT connected to %s", st.Relay)
 		if st.LastError != "" {
 			fmt.Fprintf(w, ": %s", st.LastError)
@@ -800,8 +869,11 @@ func runStatus(_ context.Context, cmd *cli.Command) error {
 			name += "." + st.Domain
 		}
 		online := "offline"
-		if p.Online {
+		switch {
+		case p.Online:
 			online = "online"
+		case p.Asleep:
+			online = "asleep"
 		}
 		hs := "never"
 		if !p.LastHandshake.IsZero() {

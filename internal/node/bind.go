@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
 
@@ -42,6 +43,15 @@ type relayBind struct {
 	out       chan []byte
 	in        chan inbound
 	connected atomic.Bool
+	// asleep is set while an on-demand node has closed its relay
+	// connection for want of traffic, and while it reconnects after. A
+	// packet sent then is queued for the connection to come, and wakes the
+	// node.
+	asleep atomic.Bool
+	wake   chan struct{}
+	// activity is when the last WireGuard packet went out or came in, in
+	// Unix nanoseconds: what an on-demand node measures idleness by.
+	activity atomic.Int64
 
 	mu        sync.Mutex
 	closed    chan struct{}
@@ -52,8 +62,10 @@ func newRelayBind() *relayBind {
 	b := &relayBind{
 		out:    make(chan []byte, queueSize),
 		in:     make(chan inbound, queueSize),
+		wake:   make(chan struct{}, 1),
 		closed: make(chan struct{}),
 	}
+	b.touch()
 	close(b.closed) // closed until Open
 	return b
 }
@@ -117,8 +129,18 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return conn.ErrWrongEndpointType
 	}
 	if !b.connected.Load() {
-		return errNoRelay
+		if !b.asleep.Load() {
+			return errNoRelay
+		}
+		// Asleep: this packet is why the node wakes. It waits in the queue
+		// for the connection; WireGuard would resend a lost handshake
+		// anyway, five seconds later.
+		select {
+		case b.wake <- struct{}{}:
+		default:
+		}
 	}
+	b.touch()
 	for _, buf := range bufs {
 		select {
 		case b.out <- wire.Frame(e.key, buf):
@@ -130,9 +152,31 @@ func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 // deliver hands a packet from the relay to WireGuard.
 func (b *relayBind) deliver(from wire.Key, packet []byte) {
+	b.touch()
 	select {
 	case b.in <- inbound{from: from, packet: packet}:
 	default:
+	}
+}
+
+// touch records traffic now.
+func (b *relayBind) touch() { b.activity.Store(time.Now().UnixNano()) }
+
+// lastActivity is when the last WireGuard packet passed, either way.
+func (b *relayBind) lastActivity() time.Time { return time.Unix(0, b.activity.Load()) }
+
+// sleep makes sends while disconnected wake the node instead of failing.
+// What was queued for the connection just closed is dropped first, so only
+// what is sent from now on counts as a reason to wake.
+func (b *relayBind) sleep() {
+	for {
+		select {
+		case <-b.out:
+		case <-b.wake:
+		default:
+			b.asleep.Store(true)
+			return
+		}
 	}
 }
 

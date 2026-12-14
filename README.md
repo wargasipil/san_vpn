@@ -299,7 +299,90 @@ How the relay fits Cloud Run:
   run all month: about US$45 a month for 1 vCPU at us-central1 prices after the
   free tier, more in Jakarta, plus internet egress for every byte the relay
   forwards. A small VPS is cheaper. Cloud Run is for when you want nothing to
-  look after.
+  look after. If the network sits unused most of the day, let the members
+  sleep instead: see the next section.
+
+### Pay only while it is used: on-demand members
+
+By default every member keeps its connection to the relay open all the time,
+so the relay is busy, and billed, all month. With on demand, a member closes
+its connection after a while without traffic, and opens it again when it is
+needed. When every member sleeps, the relay is billed almost nothing.
+
+Turn it on in two places:
+
+```powershell
+san_vpn cloudrun deploy --on-demand   # the relay: request-based billing, scales to zero
+san_vpn up --idle 5m                  # each member that may sleep (or --on-demand, the same with 5m)
+```
+
+- **The deploy flag is remembered** in the relay's file in the bucket, beside
+  the project, region and service. A later `cloudrun deploy`, after an
+  update for example, keeps it. `--on-demand=false` switches back to always
+  on. Either switch redeploys the service.
+- **The member flag is remembered** for that profile, in its `node.json`.
+  Plain `san_vpn up` keeps sleeping when idle from then on. `--idle 0` (or
+  `--on-demand=false`) makes it stay connected again. The idle time is at
+  least 30 seconds; 5 minutes is a good start.
+- **Each member decides for itself.** A machine that should always answer
+  fast (a server you reach often) can stay connected while laptops and home
+  PCs sleep. A member that stays connected keeps the relay billed, though.
+- **Old and new mix.** A member that never sleeps works with any relay. A
+  sleeping member needs this relay version: with an older one it stays
+  connected, says so once in its log, and tries again after each idle period.
+  Deploy the new relay first, then turn on `--idle`.
+
+How a sleeping member is woken:
+
+- **It sends something.** It connects at once. The first packet waits for the
+  connection, so the first try usually goes through.
+- **Another member sends to it.** The relay cannot deliver the packet, so it
+  notes that the member is wanted. The sleeping member asks the relay every 15
+  seconds (`--idle-poll`) whether anyone wants it, with a short request. When
+  the answer is yes, it connects. The sender's WireGuard retries every 5
+  seconds, and the next try goes through.
+
+So **the first connection to a sleeping machine takes about 5 to 20 seconds**:
+up to one poll interval, a few seconds if Cloud Run has to start the relay,
+and up to one WireGuard retry. An SSH or RDP client may need one retry. After
+that, traffic is as fast as always, and the machine stays awake while it is
+used.
+
+**What keeps a machine awake.** Any packet through the tunnel, either way,
+resets the idle timer. An open SSH or RDP session, a mapped network drive
+(SMB), a sync tool or a monitoring ping keeps a machine awake as long as it
+runs. WireGuard itself
+sends nothing when the tunnel is unused. The relay's keepalive pings, member
+lists and hourly renewals do not count as traffic.
+
+`san_vpn status` shows whether this machine is asleep, and since when. When it
+is awake, it shows the idle time and when the last traffic passed. In the
+peers table, `asleep` is a peer that sleeps and polls, so a packet wakes it.
+`offline` is a peer that is not running at all.
+
+**Cost.** Each poll is one short request. Three sleeping machines polling
+every 15 seconds make about 520,000 requests a month. That is inside Cloud
+Run's monthly free tier (2 million requests, 180,000 vCPU-seconds). Without
+the free tier it is about US$1 to 2. While any member is connected, the relay
+is billed by the second: about US$0.09 an hour for 1 vCPU at us-central1
+prices, more in Jakarta, plus egress. Request-based billing costs more per
+second than instance-based billing. A network that is in use around the clock
+is cheaper on the default, `cloudrun deploy` without `--on-demand`.
+
+How the pieces fit:
+
+- A poll is authenticated with the member's own key: a MAC, made with the
+  secret the member's key shares with the relay's key, over the time. The
+  relay checks it against the members it holds in memory, so a poll reads
+  nothing from Cloud Storage. A stranger, a wrong MAC and a stale time all get
+  the same answer as a member nobody wants: "not wanted". The answer carries a
+  proof that only the real member can check.
+- A member is marked wanted only when another member's packet is for it. The
+  mark is cleared when it connects, and expires after 2 minutes.
+- WireGuard keeps every peer configured while a member sleeps. That is what
+  lets a peer send to a sleeping member at all.
+- A member that wakes carries on with its old relay connection id. The other
+  members don't take the wake for a restart, and keep their WireGuard state.
 
 ## Switch networks with profiles
 
@@ -432,7 +515,7 @@ it.
 |---|---|---|
 | `setup init [--port P] [--tunnel ID] [--device-code] [--no-install] [--relay R]` | relay | Install devtunnel, sign in, and create the relay, its tunnel, anonymous access and port. Safe to rerun. |
 | `cloudrun setup [--project P] [--region R] [--service S] [--dry-run] [--relay R]` | any, with gcloud | Ready a project for the relay on Cloud Run, its file in Cloud Storage, and name it relay profile `cloudrun` (or `R`). Safe to rerun. |
-| `cloudrun deploy [--source DIR] [--image I] [--timeout D] [--dry-run] [--relay R]` | any, with gcloud | Build the relay from source with Cloud Build and run it. Again after `update`, to move it to the new release. |
+| `cloudrun deploy [--source DIR] [--image I] [--timeout D] [--on-demand] [--dry-run] [--relay R]` | any, with gcloud | Build the relay from source with Cloud Build and run it. Again after `update`, to move it to the new release. `--on-demand` bills by request and scales to zero, for members that sleep; remembered until `--on-demand=false`. |
 | `setup check [--json] [--profile P] [--relay R]` | any | Check the relay and its tunnel, and/or this member, end to end. |
 | `relay init [--url U] [--network N] [--domain D] [--relay R]` | relay | Create the relay key and network (default `10.77.0.0/24`, names under `vpn`). Run it again to change the URL or the domain; the key is kept. A new `--relay` name makes another relay. |
 | `relay run [--listen A] [--no-tunnel] [--session-limit D] [--relay R]` | relay | Serve the relay (default `127.0.0.1:8443`, or `:$PORT` when `PORT` is set), and host the dev tunnel that `setup init` made. With `--session-limit`, members renew their connections before a front cuts them. |
@@ -445,7 +528,7 @@ it.
 | `relay profile rename <old> <new>` | relay | Rename a relay profile, e.g. `default` to `tunnel`. No file moves. |
 | `relay profile forget <name>` | relay | Drop a relay profile's name. The relay itself stays as it is. |
 | `join <invite> [--url U] [--header "K: V"] [--force] [--profile P]` | member, admin | Generate this machine's key and join. The private key never leaves the machine. With `--profile`, keep it beside the networks this machine is already in. |
-| `up [--interface I] [--mtu M] [--no-firewall] [--no-dns] [--profile P]` | member, admin | Create the tunnel interface, answer the members' names, and stay connected, reconnecting by itself. |
+| `up [--interface I] [--mtu M] [--no-firewall] [--no-dns] [--idle D] [--on-demand] [--idle-poll D] [--profile P]` | member, admin | Create the tunnel interface, answer the members' names, and stay connected, reconnecting by itself. With `--idle D` (or `--on-demand`, 5 minutes), close the relay connection after `D` without traffic and open it again when needed; remembered for the profile, `--idle 0` turns it off. |
 | `status [--json] [--profile P]` | member | This machine's connection and its peers. |
 | `profile list [--json]` | member, admin | This machine's profiles: the one `up` brings up, and the one running. |
 | `profile use <profile>` | member, admin | Make a profile the one `up` brings up. A running `up` switches once restarted. |
@@ -513,3 +596,7 @@ also `gs://<bucket>[/<folder>]`, which names one relay directly) and
 - **Cloud Run support is new.** It has been tested with a fake gcloud, and with
   the relay's image in Docker against a Cloud Storage emulator. It has not yet
   run on a real Google Cloud project.
+- **On-demand members are new.** Sleeping, waking and polls run end to end
+  with WireGuard against an in-process relay, and `cloudrun deploy
+  --on-demand` against a fake gcloud. They have not yet run against a real
+  Cloud Run service with request-based billing.

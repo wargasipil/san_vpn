@@ -53,7 +53,30 @@ type Server struct {
 	limit    time.Duration // 0: sessions may last forever
 
 	handlers sync.WaitGroup // connect handlers still running
+
+	// pmu guards what sleeping members leave behind: who is wanted, and who
+	// polled lately. Lock order: mu before pmu.
+	pmu    sync.Mutex
+	wanted map[wire.Key]time.Time // a packet for it was dropped; until when that counts
+	polled map[wire.Key]time.Time // it polled; until when it counts as asleep
+	// lastIDs is each member's connection id when it last left, so an
+	// on-demand member that wakes can carry on as itself: it closed its
+	// connection, it did not restart.
+	lastIDs map[wire.Key]uint64
 }
+
+const (
+	// wantedFor is how long a dropped packet keeps a sleeping member
+	// wanted. A sender's WireGuard retries its handshake every five seconds
+	// for a minute and a half, so a sender still trying keeps it fresh.
+	wantedFor = 2 * time.Minute
+	// asleepPolls is how many polls a member may miss before it counts as
+	// gone rather than asleep.
+	asleepPolls = 3
+	// asleepMin and asleepMax bound how long one poll keeps a member asleep.
+	asleepMin = 45 * time.Second
+	asleepMax = 30 * time.Minute
+)
 
 type session struct {
 	key    wire.Key
@@ -71,7 +94,8 @@ func New(ctx context.Context, store state.Store, log *slog.Logger) (*Server, err
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{store: store, log: log, now: time.Now, sessions: map[wire.Key]*session{}}
+	s := &Server{store: store, log: log, now: time.Now, sessions: map[wire.Key]*session{},
+		wanted: map[wire.Key]time.Time{}, polled: map[wire.Key]time.Time{}, lastIDs: map[wire.Key]uint64{}}
 	if err := s.Reload(ctx); err != nil {
 		return nil, err
 	}
@@ -147,6 +171,9 @@ func (s *Server) Watch(ctx context.Context, every time.Duration) {
 			return
 		case <-t.C:
 		}
+		if s.sweep() {
+			s.broadcast() // a sleeping member stopped polling: now it is offline
+		}
 		version, err := s.store.Version(ctx)
 		if err != nil {
 			// A remote store can be briefly unreachable; say so once, not
@@ -177,6 +204,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("POST "+wire.JoinPath, s.handleJoin)
 	mux.HandleFunc("GET "+wire.ConnectPath, s.handleConnect)
+	mux.HandleFunc("POST "+wire.PollPath, s.handlePoll)
 	return mux
 }
 
@@ -368,20 +396,27 @@ func reject(ctx context.Context, c *websocket.Conn, reason string) {
 // the first: either a node that restarted before the relay noticed the old
 // connection was dead, and the new one is the one that works, or a node
 // renewing its connection before the session limit. The renewing node names
-// the connection it is replacing, and keeps its id.
+// the connection it is replacing, and keeps its id. So does an on-demand node
+// waking from sleep, naming the connection it closed when it went to sleep.
 func (s *Server) attach(sess *session, resume uint64) bool {
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
 		return false
 	}
+	s.pmu.Lock()
 	if old := s.sessions[sess.key]; old != nil {
 		if resume != 0 && old.id == resume {
 			sess.id = old.id
 			old.renewed.Store(true)
 		}
 		kick(old, "replaced by a newer connection")
+	} else if resume != 0 && s.lastIDs[sess.key] == resume {
+		sess.id = resume
 	}
+	delete(s.wanted, sess.key) // it is here now
+	delete(s.lastIDs, sess.key)
+	s.pmu.Unlock()
 	s.sessions[sess.key] = sess
 	s.mu.Unlock()
 	s.broadcast()
@@ -427,6 +462,9 @@ func (s *Server) detach(sess *session) {
 	removed := s.sessions[sess.key] == sess
 	if removed {
 		delete(s.sessions, sess.key)
+		s.pmu.Lock()
+		s.lastIDs[sess.key] = sess.id
+		s.pmu.Unlock()
 	}
 	s.mu.Unlock()
 	if removed {
@@ -464,8 +502,16 @@ func (s *Server) forward(src wire.Key, b []byte) {
 	}
 	s.mu.RLock()
 	to := s.sessions[dst]
+	_, member := s.members[dst]
 	s.mu.RUnlock()
 	if to == nil {
+		if member {
+			// Asleep, perhaps: its next poll will say it is wanted. A
+			// member that is simply off never asks, and the mark expires.
+			s.pmu.Lock()
+			s.wanted[dst] = s.now().Add(wantedFor)
+			s.pmu.Unlock()
+		}
 		return
 	}
 	copy(b[:wire.KeySize], src[:])
@@ -514,6 +560,8 @@ func (s *Server) netmapFor(key wire.Key) *wire.Netmap {
 		p := wire.Peer{Name: n.Name, PublicKey: k, IP: n.IP}
 		if sess := s.sessions[k]; sess != nil {
 			p.Online, p.Conn = true, sess.id
+		} else {
+			p.Asleep = s.asleep(k)
 		}
 		if k == key {
 			nm.Self = p
@@ -541,4 +589,99 @@ func randomID() uint64 {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return binary.BigEndian.Uint64(b[:]) | 1 // never 0, which means offline
+}
+
+// handlePoll answers a sleeping member's "does anyone want me?". It reads
+// only what the relay holds in memory -- no Cloud Storage request per poll --
+// and a stranger, a bad MAC and a stale time all get the same answer as a
+// member nobody wants: not wanted, with a proof that is random bytes.
+func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
+	var req wire.PollRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&req); err != nil {
+		http.Error(w, "malformed poll", http.StatusBadRequest)
+		return
+	}
+	resp := wire.PollResponse{Proof: make([]byte, 32)}
+	_, _ = rand.Read(resp.Proof)
+	if shared, ok := s.checkPoll(req); ok {
+		now := s.now()
+		s.mu.RLock()
+		connected := s.sessions[req.PublicKey] != nil
+		s.mu.RUnlock()
+		s.pmu.Lock()
+		resp.Wanted = !connected && now.Before(s.wanted[req.PublicKey])
+		was := now.Before(s.polled[req.PublicKey])
+		s.polled[req.PublicKey] = now.Add(asleepFor(time.Duration(req.EveryMs) * time.Millisecond))
+		s.pmu.Unlock()
+		resp.Proof = wire.PollMAC(shared, wire.RoleRelay, req.PublicKey, req.Time, resp.Wanted)
+		if !was && !connected {
+			s.broadcast() // it was offline to the others; now it is asleep
+		}
+		if resp.Wanted {
+			s.log.Debug("waking a sleeping member", "node", s.nameOf(req.PublicKey))
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// checkPoll checks that a poll comes from a member, now, and returns the
+// secret between that member and the relay.
+func (s *Server) checkPoll(req wire.PollRequest) ([]byte, bool) {
+	if d := s.now().Sub(time.UnixMilli(req.Time)); d > wire.PollWindow || d < -wire.PollWindow {
+		return nil, false
+	}
+	s.mu.RLock()
+	_, member := s.members[req.PublicKey]
+	priv := s.priv
+	s.mu.RUnlock()
+	if !member {
+		return nil, false
+	}
+	shared, err := priv.Shared(req.PublicKey)
+	if err != nil {
+		return nil, false
+	}
+	if !hmac.Equal(req.MAC, wire.PollMAC(shared, wire.RoleNode, req.PublicKey, req.Time, false)) {
+		return nil, false
+	}
+	return shared, true
+}
+
+// asleepFor is how long one poll keeps a member asleep in the others' view:
+// a few of its polls, so one lost poll does not make it look gone.
+func asleepFor(every time.Duration) time.Duration {
+	return min(max(asleepPolls*every, asleepMin), asleepMax)
+}
+
+// asleep reports whether a member with no connection polled lately. The
+// caller holds s.mu.
+func (s *Server) asleep(k wire.Key) bool {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	return s.now().Before(s.polled[k])
+}
+
+// sweep forgets marks that have run out, and reports whether a member that
+// counted as asleep has stopped polling.
+func (s *Server) sweep() bool {
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	for k, until := range s.wanted {
+		if !now.Before(until) {
+			delete(s.wanted, k)
+		}
+	}
+	gone := false
+	for k, until := range s.polled {
+		if !now.Before(until) {
+			delete(s.polled, k)
+			gone = gone || s.sessions[k] == nil
+		}
+	}
+	return gone
 }

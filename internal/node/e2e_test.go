@@ -38,6 +38,10 @@ type testRelay struct {
 	url      string
 	srv      *relay.Server
 	connects atomic.Int64 // WebSocket connections made, renewals included
+	polls    atomic.Int64 // polls from sleeping members
+	// oldRelay makes the relay answer polls as a relay from before on
+	// demand would: 404.
+	oldRelay atomic.Bool
 }
 
 func startRelay(t *testing.T, ctx context.Context) *testRelay {
@@ -59,8 +63,15 @@ func startRelayOn(t *testing.T, ctx context.Context, store state.Store) *testRel
 	r := &testRelay{store: store, srv: srv}
 	h := srv.Handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == wire.ConnectPath {
+		switch req.URL.Path {
+		case wire.ConnectPath:
 			r.connects.Add(1)
+		case wire.PollPath:
+			r.polls.Add(1)
+			if r.oldRelay.Load() {
+				http.NotFound(w, req)
+				return
+			}
 		}
 		h.ServeHTTP(w, req)
 	}))
@@ -102,13 +113,24 @@ func joinAndStart(t *testing.T, ctx context.Context, inv invite.Invite) *testNod
 
 func start(t *testing.T, ctx context.Context, cfg *node.Config) *testNode {
 	t.Helper()
+	return startWith(t, ctx, node.Options{Config: cfg})
+}
+
+// startWith runs a node with o, on a userspace network stack of its own.
+func startWith(t *testing.T, ctx context.Context, o node.Options) *testNode {
+	t.Helper()
+	cfg := o.Config
 	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{cfg.IP}, nil, 1420)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Names on, as `up` has them: every test also shows that catching DNS
 	// queries leaves the rest of the traffic alone.
-	n, err := node.New(node.Options{Config: cfg, TUN: dev, Log: quiet(), Names: true})
+	o.TUN, o.Names = dev, true
+	if o.Log == nil {
+		o.Log = quiet()
+	}
+	n, err := node.New(o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +196,12 @@ func echo(t *testing.T, n *testNode, port int) {
 // roundTrip dials from one node to another across the mesh and checks that a
 // message comes back intact.
 func roundTrip(ctx context.Context, from, to *testNode, port int, msg string) error {
-	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	return roundTripWithin(ctx, from, to, port, msg, 10*time.Second)
+}
+
+// roundTripWithin is roundTrip with a dial timeout of its own.
+func roundTripWithin(ctx context.Context, from, to *testNode, port int, msg string, timeout time.Duration) error {
+	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c, err := from.net.DialContextTCP(dctx, &net.TCPAddr{IP: to.cfg.IP.AsSlice(), Port: port})
 	if err != nil {

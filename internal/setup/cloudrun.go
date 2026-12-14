@@ -64,6 +64,11 @@ type CloudRunOptions struct {
 	// Timeout (deploy) is the service's request timeout, and so the session
 	// limit.
 	Timeout time.Duration
+	// OnDemand (deploy) picks the billing: true for request-based billing
+	// with no minimum instance, false for an instance billed all the time.
+	// Nil keeps what the last deploy recorded in the relay's file, so a
+	// deploy that does not mention it never flips a service back.
+	OnDemand *bool
 
 	// DryRun looks at everything but changes nothing, and prints the gcloud
 	// commands it would run.
@@ -80,6 +85,7 @@ type CloudRunResult struct {
 	State                    string // gs://...
 	Image                    string // deploy only
 	URL                      string // deploy only; empty after a dry run that would deploy
+	OnDemand                 bool   // deploy only: the billing it deployed with
 }
 
 // retryPause is the wait while a new service account becomes usable in IAM
@@ -277,6 +283,9 @@ func CloudRunSetup(ctx context.Context, g *GCloud, o CloudRunOptions) (*CloudRun
 	// the key never passes through anything but the bucket. The service is
 	// recorded with them, for deploy.
 	rec := &relay.CloudRun{Project: r.Project, Region: r.Region, Service: r.Service}
+	if old := c.st.CloudRun; old != nil {
+		rec.OnDemand = old.OnDemand // deploy's choice, not setup's
+	}
 	switch {
 	case o.DryRun && !c.found:
 		p.line("..", "would create the relay's key in %s", c.store)
@@ -371,6 +380,15 @@ func CloudRunDeploy(ctx context.Context, g *GCloud, o CloudRunOptions) (*CloudRu
 		return nil, fmt.Errorf("timeout %s: Cloud Run allows 1m to 1h, and the relay wants the longest", timeout)
 	}
 
+	// The billing: what this deploy was told, else what the last one chose.
+	r.OnDemand = c.st.CloudRun != nil && c.st.CloudRun.OnDemand
+	if o.OnDemand != nil {
+		if *o.OnDemand != r.OnDemand && c.st.CloudRun != nil {
+			p.line("..", "billing changes from %s to %s", billing(r.OnDemand), billing(*o.OnDemand))
+		}
+		r.OnDemand = *o.OnDemand
+	}
+
 	// The image.
 	r.Image = o.Image
 	if r.Image == "" {
@@ -387,13 +405,13 @@ func CloudRunDeploy(ctx context.Context, g *GCloud, o CloudRunOptions) (*CloudRu
 	if err != nil && !IsNotFound(err) {
 		return nil, err
 	}
-	if exists && serviceMatches(desc, r.Image, sa, env, timeout) {
-		p.line("ok", "service %s runs %s", r.Service, r.Image)
+	if exists && serviceMatches(desc, r.Image, sa, env, timeout, r.OnDemand) {
+		p.line("ok", "service %s runs %s, %s", r.Service, r.Image, billing(r.OnDemand))
 	} else {
 		if err := deploy(ctx, g, o, r, sa, env, timeout); err != nil {
 			return nil, err
 		}
-		p.line("ok", "service %s %s: %s, one instance, timeout %s", r.Service, when(exists, "updated")+when(!exists, "deployed"), r.Image, timeout)
+		p.line("ok", "service %s %s: %s, one instance, timeout %s, %s", r.Service, when(exists, "updated")+when(!exists, "deployed"), r.Image, timeout, billing(r.OnDemand))
 	}
 
 	// Members carry no Google identity: the service lets anyone in, and the
@@ -431,7 +449,7 @@ func CloudRunDeploy(ctx context.Context, g *GCloud, o CloudRunOptions) (*CloudRu
 	old := c.st.URL
 	if err := c.store.Update(ctx, &c.st, func() error {
 		c.st.URL = r.URL
-		c.st.CloudRun = &relay.CloudRun{Project: r.Project, Region: r.Region, Service: r.Service}
+		c.st.CloudRun = &relay.CloudRun{Project: r.Project, Region: r.Region, Service: r.Service, OnDemand: r.OnDemand}
 		return nil
 	}); err != nil {
 		return nil, err
@@ -529,12 +547,21 @@ func deploy(ctx context.Context, g *GCloud, o CloudRunOptions, r *CloudRunResult
 		"--max-instances", "1",
 		"--concurrency", "1000",
 		"--timeout", strconv.Itoa(int(timeout / time.Second)),
+	}
+	if r.OnDemand {
+		// Members sleep when idle (`up --idle`), so the service is often
+		// without a request: request-based billing charges only while one
+		// is open, and with no minimum instance it scales to zero.
+		args = append(args, "--cpu-throttling", "--min-instances", "0")
+	} else {
 		// Members hold their connections all the time, so the instance is
 		// busy all the time: instance-based billing is the cheaper kind.
-		"--no-cpu-throttling",
+		args = append(args, "--no-cpu-throttling")
+	}
+	args = append(args,
 		"--cpu", "1", "--memory", "512Mi",
 		"--execution-environment", "gen2",
-	}
+	)
 	// An env file, not --set-env-vars: commas and equals signs survive
 	// Windows' command line and gcloud's own list syntax untouched.
 	var yaml strings.Builder
@@ -569,8 +596,10 @@ func deploy(ctx context.Context, g *GCloud, o CloudRunOptions, r *CloudRunResult
 // serviceMatches reports whether a deployed service, as `gcloud run services
 // describe --format json` shows it, already runs the relay as wanted and is
 // ready. Anything it cannot read counts as a mismatch, and the service is
-// deployed again; so is one whose last deploy did not come up.
-func serviceMatches(desc, image, sa string, env [][2]string, timeout time.Duration) bool {
+// deployed again; so is one whose last deploy did not come up, and one billed
+// the other way: always on is CPU throttling off; on demand is throttling on
+// (Cloud Run may leave the annotation out then) and no minimum instance.
+func serviceMatches(desc, image, sa string, env [][2]string, timeout time.Duration, onDemand bool) bool {
 	var svc struct {
 		Spec struct {
 			Template struct {
@@ -598,6 +627,14 @@ func serviceMatches(desc, image, sa string, env [][2]string, timeout time.Durati
 		return c.Type == "Ready" && c.Status == "True"
 	})
 	t := svc.Spec.Template
+	ann := t.Metadata.Annotations
+	if onDemand {
+		if ann["run.googleapis.com/cpu-throttling"] == "false" || (ann["autoscaling.knative.dev/minScale"] != "" && ann["autoscaling.knative.dev/minScale"] != "0") {
+			return false
+		}
+	} else if ann["run.googleapis.com/cpu-throttling"] != "false" {
+		return false
+	}
 	if !ready ||
 		t.Metadata.Annotations["autoscaling.knative.dev/maxScale"] != "1" ||
 		t.Spec.TimeoutSeconds != int(timeout/time.Second) ||
@@ -652,6 +689,14 @@ func retryNew(ctx context.Context, justCreated bool, fn func() error) error {
 		case <-time.After(retryPause):
 		}
 	}
+}
+
+// billing names a service's billing for people.
+func billing(onDemand bool) string {
+	if onDemand {
+		return "billed on demand (request-based, scales to zero)"
+	}
+	return "billed always on (instance-based)"
 }
 
 func or(s, def string) string {

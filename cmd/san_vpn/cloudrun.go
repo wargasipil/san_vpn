@@ -46,6 +46,7 @@ func cloudrunCommand() *cli.Command {
 					&cli.StringFlag{Name: "source", Usage: "build the san_vpn source tree in `dir` (default: this release's source from GitHub, or the checkout that go run runs in)"},
 					&cli.StringFlag{Name: "image", Usage: "run this image as it is, with no build"},
 					&cli.DurationFlag{Name: "timeout", Value: setup.DefaultRequestTimeout, Usage: "request timeout, and so how long a member connection lasts before it is renewed (1m to 1h)"},
+					&cli.BoolFlag{Name: "on-demand", Usage: "request-based billing that scales to zero, for members that sleep when idle (san_vpn up --idle); --on-demand=false goes back to always on. Remembered: a deploy without it keeps the last choice"},
 				),
 				Action: runCloudRunDeploy,
 			},
@@ -191,6 +192,7 @@ func runCloudRunDeploy(ctx context.Context, cmd *cli.Command) error {
 	}
 	o.Image = cmd.String("image")
 	o.Timeout = cmd.Duration("timeout")
+	o.OnDemand = onDemandOption(cmd)
 	if o.Image == "" {
 		var done func()
 		if o.Tag, o.Source, done, err = deploySource(cmd); err != nil {
@@ -220,6 +222,16 @@ func runCloudRunDeploy(ctx context.Context, cmd *cli.Command) error {
 	return nil
 }
 
+// onDemandOption is deploy's --on-demand: nil when not given, so the billing
+// the last deploy recorded stays.
+func onDemandOption(cmd *cli.Command) *bool {
+	if !cmd.IsSet("on-demand") {
+		return nil
+	}
+	v := cmd.Bool("on-demand")
+	return &v
+}
+
 // printCloudRunNext says how to invite to the relay just deployed.
 func printCloudRunNext(w io.Writer, p relayPick, res *setup.CloudRunResult) {
 	if p.name == "" {
@@ -240,6 +252,9 @@ func printCloudRunNext(w io.Writer, p relayPick, res *setup.CloudRunResult) {
 		fmt.Fprintf(w, "On another machine signed in to gcloud, name it first: san_vpn relay profile add %s %s\n", p.name, res.State)
 	}
 	fmt.Fprintf(w, "After `san_vpn update`, run `san_vpn cloudrun deploy%s` again to move the relay to the new release.\n", cloudRunArg(p, res))
+	if res.OnDemand {
+		fmt.Fprintln(w, "The relay is billed on demand. Members save only when they sleep: start them with `san_vpn up --idle 5m` (remembered per profile).")
+	}
 }
 
 func deploySource(cmd *cli.Command) (string, func(context.Context) (string, error), func(), error) {

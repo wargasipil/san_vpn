@@ -61,6 +61,11 @@ type CloudRun struct {
 	Project string `json:"project"`
 	Region  string `json:"region"`
 	Service string `json:"service"`
+	// OnDemand is the billing the last `cloudrun deploy` chose: true for
+	// request-based billing, which scales to zero and suits members that
+	// sleep when idle (`up --idle`); false for the default, an instance
+	// billed all the time. A later deploy keeps it unless told otherwise.
+	OnDemand bool `json:"on_demand,omitempty"`
 }
 
 // Node is a member.

@@ -50,7 +50,21 @@ type Options struct {
 	// (office.vpn) at the network's DNS address, inside the tunnel. Pointing
 	// the operating system at it is osnet's job.
 	Names bool
+	// Idle, when set, makes the node on demand: after this long with no
+	// WireGuard packet either way it closes its relay connection, and opens
+	// it again when it has a packet to send or when the relay says another
+	// member sent it one. Zero keeps the connection open all the time.
+	Idle time.Duration
+	// Poll is how often a sleeping node asks the relay whether anyone
+	// wants it. Zero means DefaultPoll.
+	Poll time.Duration
 }
+
+// DefaultIdle and DefaultPoll are the on-demand settings `up` offers.
+const (
+	DefaultIdle = 5 * time.Minute
+	DefaultPoll = 15 * time.Second
+)
 
 // Node is a running member.
 type Node struct {
@@ -62,10 +76,19 @@ type Node struct {
 	// before the first, or without Options.Names.
 	names atomic.Pointer[names.Table]
 
+	// idleClose is set by the idle watch when it ends a session so the
+	// node can sleep.
+	idleClose atomic.Bool
+	// warned is the last poll problem logged, so each is said once.
+	warned atomic.Pointer[string]
+
 	mu        sync.Mutex
+	asleep    bool      // on demand, with the relay connection closed
+	slept     time.Time // when it went to sleep
 	peers     map[wire.Key]netip.Addr
 	conns     map[wire.Key]uint64 // last relay connection seen per peer
 	fresh     bool                // no member list applied since we (re)connected
+	resumed   uint64              // the relay connection id a wake asked to carry on with
 	netmap    *wire.Netmap
 	connected bool
 	since     time.Time
@@ -82,6 +105,12 @@ func New(o Options) (*Node, error) {
 	}
 	if o.HTTPClient == nil {
 		o.HTTPClient = http.DefaultClient
+	}
+	if o.Poll <= 0 {
+		o.Poll = DefaultPoll
+	}
+	if o.Idle < 0 {
+		o.Idle = 0
 	}
 	n := &Node{o: o, log: o.Log, bind: newRelayBind(), peers: map[wire.Key]netip.Addr{}, conns: map[wire.Key]uint64{}}
 
@@ -109,23 +138,43 @@ func New(o Options) (*Node, error) {
 // device down. A lost connection is redialled with backoff; it is never an
 // error, because a relay restart or a network change is ordinary. A
 // connection the relay will end at its session limit is renewed before then,
-// without a gap.
+// without a gap. An on-demand node (Options.Idle) closes its connection when
+// idle and sleeps until it is wanted; see sleep.
 func (n *Node) Run(ctx context.Context) error {
 	defer n.dev.Close()
 	backoff := backoffMin
+	var resume uint64
 	for {
 		start := time.Now()
-		l, err := n.connect(ctx, 0)
+		l, err := n.connect(ctx, resume)
+		// A node woken by a packet queued what it had to send; from here on,
+		// without a connection, sends fail as usual again.
+		n.bind.asleep.Store(false)
 		if err == nil {
 			n.log.Info("connected to relay", "relay", n.o.Config.RelayURL, "ip", n.o.Config.IP)
-			n.setConnected(true)
+			n.setConnected(true, resume)
+			resume = 0
 			for l != nil {
 				l, err = n.session(ctx, l)
 			}
-			n.setConnected(false)
+			n.setConnected(false, 0)
 		}
 		if ctx.Err() != nil {
 			return nil
+		}
+		if errors.Is(err, errIdle) {
+			n.log.Info("no traffic; closed the relay connection until there is some", "idle", n.o.Idle)
+			if !n.sleep(ctx) {
+				return nil
+			}
+			// Sleeping is not restarting: carry on as the same connection,
+			// so no peer starts its WireGuard session with us over -- that
+			// would drop the very handshake that woke us. A relay that
+			// cannot resume gives a new id, and then everyone resets as
+			// after any reconnect.
+			resume = n.selfConn()
+			backoff = backoffMin
+			continue
 		}
 		n.setError(err)
 		n.log.Warn("relay connection lost", "err", err)
@@ -213,6 +262,16 @@ func (n *Node) session(ctx context.Context, l *link) (*link, error) {
 	wg.Add(2)
 	go func() { defer wg.Done(); n.writeLoop(sctx, cancel, c) }()
 	go func() { defer wg.Done(); wire.Keepalive(sctx, c, wire.KeepaliveInterval, wire.KeepaliveTimeout) }()
+	if n.o.Idle > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if n.watchIdle(sctx) {
+				n.idleClose.Store(true)
+				cancel()
+			}
+		}()
+	}
 	r := n.scheduleRenewal(ctx, l.renewAfter, cancel)
 
 	var err error
@@ -225,7 +284,14 @@ func (n *Node) session(ctx context.Context, l *link) (*link, error) {
 	}
 	cancel()
 	wg.Wait() // the next session's writer must not race this one's
-	if next := r.finish(); next != nil {
+	next := r.finish()
+	if n.idleClose.Swap(false) {
+		if next != nil {
+			_ = next.c.CloseNow() // a renewal that raced the idle close
+		}
+		return nil, errIdle
+	}
+	if next != nil {
 		return next, nil
 	}
 	return nil, err
@@ -452,13 +518,15 @@ func (n *Node) applyNetmap(nm *wire.Netmap) {
 	// waiting out fifteen seconds of silence to find out.
 	want := make(map[wire.Key]netip.Addr, len(nm.Peers))
 	reset := map[wire.Key]bool{}
+	fresh := n.fresh && (n.resumed == 0 || nm.Self.Conn != n.resumed)
+	n.resumed = 0
 	for _, p := range nm.Peers {
 		if p.PublicKey == self || !cfg.Network.Contains(p.IP) || p.IP == cfg.IP {
 			continue
 		}
 		want[p.PublicKey] = p.IP
 		if p.Conn != 0 {
-			if old := n.conns[p.PublicKey]; n.fresh || (old != 0 && old != p.Conn) {
+			if old := n.conns[p.PublicKey]; fresh || (old != 0 && old != p.Conn) {
 				reset[p.PublicKey] = true
 			}
 			n.conns[p.PublicKey] = p.Conn
@@ -502,7 +570,12 @@ func (n *Node) changed() {
 	}
 }
 
-func (n *Node) setConnected(v bool) {
+// setConnected records the connection coming up or going down. resumed is
+// the relay connection id a woken node asked to carry on with, or 0.
+func (n *Node) setConnected(v bool, resumed uint64) {
+	if v {
+		n.bind.touch() // idleness counts from the connection
+	}
 	n.bind.connected.Store(v)
 	n.mu.Lock()
 	n.connected = v
@@ -510,6 +583,7 @@ func (n *Node) setConnected(v bool) {
 		n.since = time.Now()
 		n.lastErr = ""
 		n.fresh = true
+		n.resumed = resumed
 	}
 	n.mu.Unlock()
 	n.changed()
@@ -535,6 +609,15 @@ type Status struct {
 	Connected bool         `json:"connected"`
 	Since     time.Time    `json:"since,omitzero"`
 	LastError string       `json:"last_error,omitempty"`
+	// Idle is the on-demand setting: how long without traffic before the
+	// node closes its relay connection. Zero for a node always connected.
+	Idle time.Duration `json:"idle,omitempty"`
+	// Asleep is an on-demand node that has closed its relay connection;
+	// AsleepSince says since when. LastActivity is the last WireGuard
+	// packet either way, set for on-demand nodes.
+	Asleep       bool      `json:"asleep,omitempty"`
+	AsleepSince  time.Time `json:"asleep_since,omitzero"`
+	LastActivity time.Time `json:"last_activity,omitzero"`
 	// Domain and DNS say where the members' names are answered: office.vpn
 	// at 10.77.0.254. Empty when names are off.
 	Domain string       `json:"domain,omitempty"`
@@ -549,6 +632,9 @@ type PeerStatus struct {
 	PublicKey wire.Key   `json:"public_key"`
 	// Online is the relay's word: it has a connection from this peer.
 	Online bool `json:"online"`
+	// Asleep is the relay's word too: no connection, but the peer polls,
+	// so a packet to it wakes it. False from relays older than on demand.
+	Asleep bool `json:"asleep,omitempty"`
 	// LastHandshake is WireGuard's: when the encrypted session with this
 	// peer was last renewed. Unlike Online, it proves the path end to end.
 	LastHandshake time.Time `json:"last_handshake,omitzero"`
@@ -578,6 +664,12 @@ func (n *Node) Status() Status {
 	if n.connected {
 		st.Since = n.since
 	}
+	if n.o.Idle > 0 {
+		st.Idle, st.LastActivity = n.o.Idle, n.bind.lastActivity()
+		if n.asleep {
+			st.Asleep, st.AsleepSince = true, n.slept
+		}
+	}
 	if t := n.names.Load(); t != nil && t.Server.IsValid() {
 		st.Domain, st.DNS = t.Domain, t.Server
 	}
@@ -588,7 +680,7 @@ func (n *Node) Status() Status {
 			}
 			s := stats[p.PublicKey]
 			st.Peers = append(st.Peers, PeerStatus{
-				Name: p.Name, IP: p.IP, PublicKey: p.PublicKey, Online: p.Online,
+				Name: p.Name, IP: p.IP, PublicKey: p.PublicKey, Online: p.Online, Asleep: p.Asleep && !p.Online,
 				LastHandshake: s.LastHandshake, RxBytes: s.RxBytes, TxBytes: s.TxBytes,
 			})
 		}

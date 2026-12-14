@@ -216,9 +216,23 @@ func (f *fakeGCloud) deploy(args []string) {
 		f.t.Errorf("deploy of %s, which was never built", image)
 		ready = "False"
 	}
+	ann := map[string]string{"autoscaling.knative.dev/maxScale": flag(args, "--max-instances")}
+	switch {
+	case slices.Contains(args, "--no-cpu-throttling") && slices.Contains(args, "--cpu-throttling"):
+		f.t.Errorf("deploy with both CPU throttling flags: %v", args)
+	case slices.Contains(args, "--no-cpu-throttling"):
+		ann["run.googleapis.com/cpu-throttling"] = "false"
+	case slices.Contains(args, "--cpu-throttling"):
+		// Cloud Run leaves the annotation out for the default, throttled.
+	default:
+		f.t.Errorf("deploy that leaves the billing to whatever the service had: %v", args)
+	}
+	if m := flag(args, "--min-instances"); m != "" {
+		ann["autoscaling.knative.dev/minScale"] = m
+	}
 	f.service = map[string]any{
 		"spec": map[string]any{"template": map[string]any{
-			"metadata": map[string]any{"annotations": map[string]string{"autoscaling.knative.dev/maxScale": flag(args, "--max-instances")}},
+			"metadata": map[string]any{"annotations": ann},
 			"spec": map[string]any{
 				"timeoutSeconds":     json.Number(flag(args, "--timeout")),
 				"serviceAccountName": flag(args, "--service-account"),
@@ -524,5 +538,123 @@ func TestCloudRunSetupLeavesAnEditorBuilderAlone(t *testing.T) {
 	}
 	if lastCall(f, "projects", "add-iam-policy-binding") != nil {
 		t.Fatal("granted a role to a builder that is already an editor")
+	}
+}
+
+// --on-demand deploys with request-based billing and no minimum instance,
+// and the relay's file remembers it: a later deploy that does not mention it
+// keeps it, and changes nothing; --on-demand=false switches back, and that
+// is a real redeploy, because the service is compared billing included.
+func TestCloudRunDeployOnDemand(t *testing.T) {
+	f, gs, o, _ := cloudRunWorld(t)
+	ctx := context.Background()
+	if _, err := CloudRunSetup(ctx, f.gcloud(), o); err != nil {
+		t.Fatal(err)
+	}
+	yes, no := true, false
+	onDemand := func() bool {
+		var st relay.State
+		if err := json.Unmarshal(gs.Object("proj-san-vpn", "relay.json"), &st); err != nil || st.CloudRun == nil {
+			t.Fatalf("relay file: %v", err)
+		}
+		return st.CloudRun.OnDemand
+	}
+
+	// A dry run shows the flags and changes nothing.
+	var out bytes.Buffer
+	dry := o
+	dry.OnDemand, dry.DryRun, dry.Out = &yes, true, &out
+	if _, err := CloudRunDeploy(ctx, f.gcloud(), dry); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if lastCall(f, "run", "deploy") != nil {
+		t.Fatal("a dry run deployed")
+	}
+	for _, want := range []string{"would run: gcloud run deploy", "--cpu-throttling --min-instances 0", "billed on demand"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("on-demand dry run output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "--no-cpu-throttling") {
+		t.Errorf("on-demand dry run keeps instance billing:\n%s", out.String())
+	}
+	if onDemand() {
+		t.Fatal("a dry run recorded the billing")
+	}
+
+	o.OnDemand = &yes
+	res, err := CloudRunDeploy(ctx, f.gcloud(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deploy := lastCall(f, "run", "deploy")
+	if !res.OnDemand || !slices.Contains(deploy, "--cpu-throttling") || slices.Contains(deploy, "--no-cpu-throttling") || flag(deploy, "--min-instances") != "0" {
+		t.Fatalf("on-demand deploy: %v (result %+v)", deploy, res)
+	}
+	if !onDemand() {
+		t.Fatal("the relay file does not remember on demand")
+	}
+
+	// Without the flag: still on demand, and nothing to do.
+	o.OnDemand = nil
+	f.calls = nil
+	if res, err = CloudRunDeploy(ctx, f.gcloud(), o); err != nil || !res.OnDemand {
+		t.Fatalf("deploy without the flag: %+v, %v", res, err)
+	}
+	if m := f.mutations(); len(m) > 0 {
+		t.Fatalf("a deploy without the flag changed things:\n%s", strings.Join(m, "\n"))
+	}
+
+	// Setup again keeps deploy's choice.
+	if _, err := CloudRunSetup(ctx, f.gcloud(), o); err != nil || !onDemand() {
+		t.Fatalf("setup forgot on demand: %v", err)
+	}
+
+	// --on-demand=false: a real redeploy, back to instance billing.
+	o.OnDemand = &no
+	f.calls = nil
+	if res, err = CloudRunDeploy(ctx, f.gcloud(), o); err != nil || res.OnDemand {
+		t.Fatalf("deploy --on-demand=false: %+v, %v", res, err)
+	}
+	if deploy := lastCall(f, "run", "deploy"); deploy == nil || !slices.Contains(deploy, "--no-cpu-throttling") || slices.Contains(deploy, "--min-instances") {
+		t.Fatalf("switching back deployed %v", deploy)
+	}
+	if onDemand() {
+		t.Fatal("the relay file still says on demand")
+	}
+}
+
+func TestServiceMatchesBilling(t *testing.T) {
+	const image, sa = "img", "sa@proj"
+	env := [][2]string{{"SAN_VPN_STATE", "gs://b"}}
+	desc := func(ann map[string]string) string {
+		ann["autoscaling.knative.dev/maxScale"] = "1"
+		b, _ := json.Marshal(map[string]any{
+			"spec": map[string]any{"template": map[string]any{
+				"metadata": map[string]any{"annotations": ann},
+				"spec": map[string]any{"timeoutSeconds": 3600, "serviceAccountName": sa,
+					"containers": []map[string]any{{"image": image, "env": []map[string]string{{"name": "SAN_VPN_STATE", "value": "gs://b"}}}}},
+			}},
+			"status": map[string]any{"conditions": []map[string]string{{"type": "Ready", "status": "True"}}},
+		})
+		return string(b)
+	}
+	for _, c := range []struct {
+		name     string
+		ann      map[string]string
+		onDemand bool
+		want     bool
+	}{
+		{"always on, throttling off", map[string]string{"run.googleapis.com/cpu-throttling": "false"}, false, true},
+		{"always on wanted, throttled", map[string]string{"run.googleapis.com/cpu-throttling": "true"}, false, false},
+		{"always on wanted, annotation left out", map[string]string{}, false, false},
+		{"on demand, annotation left out", map[string]string{}, true, true},
+		{"on demand, throttled, min 0", map[string]string{"run.googleapis.com/cpu-throttling": "true", "autoscaling.knative.dev/minScale": "0"}, true, true},
+		{"on demand wanted, throttling off", map[string]string{"run.googleapis.com/cpu-throttling": "false"}, true, false},
+		{"on demand wanted, a minimum instance", map[string]string{"autoscaling.knative.dev/minScale": "1"}, true, false},
+	} {
+		if got := serviceMatches(desc(c.ann), image, sa, env, time.Hour, c.onDemand); got != c.want {
+			t.Errorf("%s: serviceMatches = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

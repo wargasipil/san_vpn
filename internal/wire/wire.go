@@ -30,6 +30,9 @@ const (
 	ConnectPath = "/v1/connect"
 	// JoinPath is where a node trades an invite for membership.
 	JoinPath = "/v1/join"
+	// PollPath is where a sleeping node asks whether anyone wants it. See
+	// PollRequest.
+	PollPath = "/v1/poll"
 
 	// ProtocolVersion is sent in Auth. A relay refuses a version it does not
 	// speak instead of guessing at what the node means.
@@ -131,6 +134,11 @@ type Peer struct {
 	IP        netip.Addr `json:"ip"`
 	// Online is whether the relay currently has a connection from it.
 	Online bool `json:"online"`
+	// Asleep is a member with no connection that still asks the relay,
+	// every few seconds, whether anyone wants it: an on-demand member
+	// that closed its connection for want of traffic. A packet sent to it
+	// wakes it within one poll. Old relays never set it.
+	Asleep bool `json:"asleep,omitempty"`
 	// Conn names the peer's current connection to the relay, and changes
 	// whenever it reconnects. A peer that reconnected may have restarted and
 	// lost its WireGuard sessions; plain WireGuard would only notice after
@@ -166,6 +174,56 @@ func JoinMAC(secret []byte, inviteID string, pub Key) []byte {
 	m.Write([]byte(inviteID))
 	m.Write([]byte{'\n'})
 	m.Write(pub[:])
+	return m.Sum(nil)
+}
+
+// PollRequest is what a sleeping node posts to PollPath: "does anyone want
+// me?". A sleeping node has closed its connection, so a packet for it stops
+// at the relay; the relay remembers that the node is wanted, and the node's
+// next poll says so, and it connects.
+//
+// A poll is a plain request, not a WebSocket, and never held open: on Cloud
+// Run with request-based billing, an open request is billed for as long as it
+// is open, and a poll costs a few milliseconds.
+type PollRequest struct {
+	PublicKey Key `json:"public_key"`
+	// Time is when the node made the request, in Unix milliseconds. The
+	// relay accepts it within PollWindow of its own clock.
+	Time int64 `json:"time"`
+	// EveryMs is how often the node polls, so the relay can tell a member
+	// that sleeps from one that is gone.
+	EveryMs int64  `json:"every_ms,omitempty"`
+	MAC     []byte `json:"mac"`
+}
+
+// PollResponse is the relay's answer. Proof is PollMAC under the relay's
+// role over the request's time and the answer. A relay that does not know
+// the node, or whose check of the MAC failed, answers not wanted with random
+// bytes as its proof: from the outside, a member and a stranger get the same
+// answer, and only the node itself can tell the proof is no good.
+type PollResponse struct {
+	Wanted bool   `json:"wanted"`
+	Proof  []byte `json:"proof"`
+}
+
+// PollWindow is how far a poll's time may be from the relay's clock. A
+// replayed poll only learns what the node would have learned, so the window
+// is about clocks that drift, not about secrecy.
+const PollWindow = 2 * time.Minute
+
+// PollMAC authenticates a poll and its answer with the secret between the
+// node's key and the relay's, the same one Proof uses. The node signs with
+// RoleNode (wanted false), the relay with RoleRelay over its answer.
+func PollMAC(shared []byte, role string, pub Key, t int64, wanted bool) []byte {
+	m := hmac.New(sha256.New, shared)
+	m.Write([]byte("san_vpn/v1 poll " + role + "\n"))
+	m.Write(pub[:])
+	var b [9]byte
+	binary.BigEndian.PutUint64(b[:8], uint64(t))
+	if wanted {
+		b[8] = 1
+	}
+	m.Write(b[:])
 	return m.Sum(nil)
 }
 
