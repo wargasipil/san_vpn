@@ -1,0 +1,4 @@
+# Only the Dockerfile is needed to build the image; builder.sh is read from
+# the mounted repository at run time.
+*
+!Dockerfile

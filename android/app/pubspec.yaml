@@ -1,0 +1,27 @@
+name: san_vpn
+description: "San VPN for Android: joins a san_vpn network over its relay."
+publish_to: 'none'
+
+# Overridden at build time from the san_vpn version (android/version.sh):
+# --build-name is the versionName, --build-number the versionCode.
+version: 0.0.0+1
+
+environment:
+  sdk: ^3.14.3
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  # QR scan on Join: CameraX + ML Kit barcode scanning.
+  mobile_scanner: ^7.5.1
+  # Lucide icons, as in San UI Kit.
+  lucide_icons_flutter: ^4.0.5
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

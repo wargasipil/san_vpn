@@ -7,6 +7,18 @@
 # goes to ghcr.io/<owner>/san_vpn:<tag> (and :latest); Cloud Run builds its
 # own from the tag's source (`san_vpn cloudrun deploy`). A tag with a "-"
 # (v0.2.0-rc1) becomes a prerelease, and does not move :latest.
+#
+# The Android app (job "android") is built and signed here too, and attached
+# to the same release as san_vpn-android.apk. It needs four repository
+# secrets (Settings > Secrets and variables > Actions); without them the job
+# skips with a notice and the release is published without the APK:
+#
+#   ANDROID_KEYSTORE_BASE64    the release keystore (.jks), base64 -w0
+#   ANDROID_KEYSTORE_PASSWORD  its store password
+#   ANDROID_KEY_ALIAS          the key's alias in it
+#   ANDROID_KEY_PASSWORD       the key's password (optional: the store's)
+#
+# How to make the keystore: android/README.md, "Release signing".
 name: release
 
 on:
@@ -77,9 +89,103 @@ jobs:
           - Check downloads against \`SHA256SUMS\`.
           - **Relay on Cloud Run**: \`san_vpn cloudrun setup\`, then \`san_vpn cloudrun deploy\`, which builds this tag from source with Cloud Build.
           - **Relay in Docker**: image \`ghcr.io/${REPO,,}:$TAG\`.
+          - **Android**: \`san_vpn-android.apk\` (Android 7+), attached a few minutes after the others; the app shows "Update available" when a newer one is out.
           EOF
           prerelease=()
           if [[ "$TAG" == *-* ]]; then prerelease=(--prerelease); fi
           gh release create "$TAG" dist/* "${prerelease[@]}" \
             --verify-tag --title "san_vpn $TAG" \
             --notes-file notes.md --generate-notes
+
+  android:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      SANVPN_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      SANVPN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      SANVPN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - name: Signing secrets
+        id: key
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$SANVPN_KEYSTORE_PASSWORD" ] || [ -z "$SANVPN_KEY_ALIAS" ]; then
+            echo "::notice title=Android APK skipped::ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS are not all set; the release has no APK. See android/README.md, Release signing."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.key.outputs.ok == 'true'
+
+      # The same versions as the builder image (android/Dockerfile ARGs).
+      - name: Toolchain versions
+        if: steps.key.outputs.ok == 'true'
+        id: tools
+        run: |
+          for a in FLUTTER_VERSION GOMOBILE_VERSION ANDROID_PLATFORM BUILD_TOOLS NDK_VERSION; do
+            v=$(sed -n "s/^ARG $a=//p" android/Dockerfile)
+            [ -n "$v" ] || { echo "no ARG $a in android/Dockerfile" >&2; exit 1; }
+            echo "${a,,}=$v" >> "$GITHUB_OUTPUT"
+          done
+
+      - uses: actions/setup-go@v7
+        if: steps.key.outputs.ok == 'true'
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-java@v5
+        if: steps.key.outputs.ok == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        if: steps.key.outputs.ok == 'true'
+        with:
+          channel: stable
+          flutter-version: ${{ steps.tools.outputs.flutter_version }}
+          cache: true
+
+      - name: Android SDK, NDK and gomobile
+        if: steps.key.outputs.ok == 'true'
+        env:
+          PLATFORM: ${{ steps.tools.outputs.android_platform }}
+          BUILD_TOOLS: ${{ steps.tools.outputs.build_tools }}
+          NDK: ${{ steps.tools.outputs.ndk_version }}
+          GOMOBILE: ${{ steps.tools.outputs.gomobile_version }}
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdk" --licenses > /dev/null || true
+          "$sdk" --install "platforms;$PLATFORM" "build-tools;$BUILD_TOOLS" "ndk;$NDK" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+          echo "APKSIGNER=$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" >> "$GITHUB_ENV"
+          go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE" "golang.org/x/mobile/cmd/gobind@$GOMOBILE"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Test and build the signed APK
+        if: steps.key.outputs.ok == 'true'
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export SANVPN_KEYSTORE="$RUNNER_TEMP/release.jks"
+          bash android/builder.sh core
+          bash android/builder.sh test
+          bash android/builder.sh release
+          "$APKSIGNER" verify --print-certs android/build/san_vpn-android.apk | grep -v '^WARNING'
+          rm -f "$SANVPN_KEYSTORE"
+
+      - name: Attach to the release
+        if: steps.key.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          apk=android/build/san_vpn-android.apk
+          gh release upload "$TAG" "$apk" --clobber
+          # One SHA256SUMS for every file of the release.
+          mkdir sums
+          gh release download "$TAG" -p SHA256SUMS -D sums
+          (cd "$(dirname "$apk")" && sha256sum -- "$(basename "$apk")") >> sums/SHA256SUMS
+          gh release upload "$TAG" sums/SHA256SUMS --clobber

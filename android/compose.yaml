@@ -1,0 +1,50 @@
+# The Android toolchain as one service. From the repository root:
+#
+#   docker compose -f android/compose.yaml build             # once, ~5 GB
+#   docker compose -f android/compose.yaml run --rm builder core
+#   docker compose -f android/compose.yaml run --rm builder build
+#   docker compose -f android/compose.yaml run --rm -e ADB_TARGET=192.168.1.20:5555 builder install
+#
+# The repository is mounted at /src, so outputs land in the working tree
+# (android/app/libs/sanvpn.aar, android/build/*.apk). Downloads that every
+# build needs again (Gradle, pub, Go modules and build cache) live in named
+# volumes; adb's key lives in one too, so the phone asks to allow this
+# computer once, not on every run. See android/README.md.
+name: san_vpn_android
+
+services:
+  builder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: san_vpn_android:latest
+    working_dir: /src
+    # Gradle and gomobile take every core they get and leave the PC
+    # unresponsive; two is enough (override: BUILDER_CPUS=4).
+    cpus: ${BUILDER_CPUS:-2}
+    volumes:
+      - ..:/src
+      - gradle:/root/.gradle
+      - pub:/root/.pub-cache
+      - gomod:/go/pkg/mod
+      - gocache:/root/.cache/go-build
+      - adb:/root/.android
+    environment:
+      ADB_TARGET: ${ADB_TARGET:-}
+      ADB_PAIR: ${ADB_PAIR:-}
+      ADB_CODE: ${ADB_CODE:-}
+      GOMOBILE_TARGETS: ${GOMOBILE_TARGETS:-}
+      VERSION: ${VERSION:-}
+      # Release signing (builder.sh release): a keystore mounted or copied
+      # under the repository, never committed. See android/README.md.
+      SANVPN_KEYSTORE: ${SANVPN_KEYSTORE:-}
+      SANVPN_KEYSTORE_PASSWORD: ${SANVPN_KEYSTORE_PASSWORD:-}
+      SANVPN_KEY_ALIAS: ${SANVPN_KEY_ALIAS:-}
+      SANVPN_KEY_PASSWORD: ${SANVPN_KEY_PASSWORD:-}
+
+volumes:
+  gradle:
+  pub:
+  gomod:
+  gocache:
+  adb:

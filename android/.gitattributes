@@ -1,0 +1,2 @@
+# Read by bash inside the Linux container: a CRLF checkout would break it.
+*.sh text eol=lf

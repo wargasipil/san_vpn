@@ -1,0 +1,4 @@
+# Build outputs: the Go core's AAR and the APKs.
+/build/
+/app/libs/sanvpn.aar
+/app/libs/sanvpn-sources.jar
