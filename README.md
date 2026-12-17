@@ -421,6 +421,71 @@ san_vpn up                                    # or, just this once: san_vpn up -
 - Profiles are for members. The relay side has its own:
   [relay profiles](#look-after-several-relays-with-relay-profiles).
 
+## Run a member as a service
+
+`up` runs in a terminal and stops when you close it. `service install` makes
+the operating system run it instead: from boot, with nobody logged in, and
+started again if it fails. Run it from an administrator terminal (sudo on
+Linux), after `join`:
+
+```powershell
+san_vpn service install                     # the current profile
+san_vpn service install --profile cloudrun --on-demand
+san_vpn service status
+san_vpn service logs -f                     # Ctrl+C to stop following
+```
+
+```text
+> san_vpn service install
+installed service san_vpn-default (San VPN (default)), started at boot
+  member    home 10.77.0.2/24 via https://san-vpn-k3x9qa-8443.asse.devtunnels.ms
+  copied    from C:\ProgramData\san_vpn to C:\ProgramData\san_vpn\default
+  binary    C:\Program Files\san_vpn\san_vpn.exe (copied)
+  settings  interface san_vpn, mtu 1420, always connected, log info
+  state     running
+```
+
+- **It runs from a copy.** `install` copies the profile's membership (its key,
+  address, relay and on-demand setting) into a folder of the service's own,
+  which only administrators (root) can read. Change the profile later (a new
+  `join --force`, say) and run `service install` again to copy it over.
+- **The binary is copied too**, to `C:\Program Files\san_vpn\san_vpn.exe` or
+  `/usr/local/bin/san_vpn`, so the service never runs from a Downloads folder.
+  Installing from a newer build replaces it; a newer release already there
+  stays.
+- **`install` takes `up`'s flags**: `--interface`, `--mtu`, `--no-dns`,
+  `--no-firewall`, `--idle`, `--on-demand`, `--idle-poll`, and the global
+  `--log-level`. Run it again with other flags to change them; flags you leave
+  out keep what the last install chose. It restarts the service, so the new
+  settings take effect at once.
+- **One service per profile.** A machine in two networks runs two services,
+  `san_vpn-tunnel` and `san_vpn-cloudrun`, each on its own interface: the
+  second needs `--interface`, for example `--interface sv-cloudrun`.
+- **A typed `up` and the service never fight.** `up` refuses a profile whose
+  service runs ("already running as a service (home); use `san_vpn service
+  stop --profile home` first"), and an interface another profile's service
+  holds. `install` and `start` refuse while a typed `up` runs.
+- **`status` shows the service** when the profile has one. `service status`
+  adds the service's own state and settings.
+- **Stopping takes everything down**: the tunnel interface, the firewall rule
+  and the names. It starts again at the next boot; `service uninstall` removes
+  it. `uninstall` keeps the membership copy and says where; `--purge` deletes
+  it, with its logs (and, with the last service, `C:\Program Files\san_vpn`).
+- **On demand works the same** under the service: it is just `up`.
+
+| | Windows | Linux |
+|---|---|---|
+| Service | `san_vpn-<profile>`, "San VPN (<profile>)", automatic (delayed) start | `san_vpn@<profile>`, from the template unit `/etc/systemd/system/san_vpn@.service`, after `network-online.target` |
+| On failure | restart after 5 s, three times, then every minute | `Restart=always`, after 5 s |
+| Membership copy | `C:\ProgramData\san_vpn\<profile>`, SYSTEM and Administrators only | `/etc/san_vpn/<profile>`, root only (0700) |
+| Logs | `C:\ProgramData\san_vpn\<profile>\logs\san_vpn.log` (5 MB, two older files kept), and start, stop and errors in the Application event log | the journal: `journalctl -u san_vpn@<profile>` |
+
+`service logs` reads either one. `service start`, `stop`, `restart`,
+`status` and `logs` pick the only service without `--profile`. Linux without
+systemd is not supported: start `san_vpn up` from your init system instead.
+On Windows, a service command typed in a terminal that is not elevated
+offers to open an administrator window and run it there.
+
 ## Look after several relays with relay profiles
 
 A machine that looks after more than one relay, say the dev tunnel relay it
@@ -533,6 +598,10 @@ it.
 | `profile list [--json]` | member, admin | This machine's profiles: the one `up` brings up, and the one running. |
 | `profile use <profile>` | member, admin | Make a profile the one `up` brings up. A running `up` switches once restarted. |
 | `profile rename <old> <new>` | member, admin | Rename a profile, e.g. `default` to `tunnel`. Not while `up` runs on it. |
+| `service install [--profile P] [up's flags]` | member, admin | Copy the profile's membership for a service, register it to start at boot, and start it. Again to change its flags. |
+| `service status \| start \| stop \| restart [--profile P]` | member, admin | The service's state and connection; start, stop (taking the tunnel down) or restart it. |
+| `service uninstall [--profile P] [--purge]` | member, admin | Stop and remove the service. `--purge` also deletes its membership copy and logs. |
+| `service logs [-f] [-n N] [--profile P]` | member, admin | The service's log: its log file on Windows, the journal on Linux. |
 | `update [tag] [--check] [--force]` | any | Replace this binary with the latest release, or with release `tag`, once it matches `SHA256SUMS` and runs. |
 
 The admin commands (`invite`, `remove`) change the relay's file while
@@ -553,13 +622,18 @@ also `gs://<bucket>[/<folder>]`, which names one relay directly) and
 | Other profiles (`profiles/<name>/node.json`), the current one (`profile.json`) | in the member's folder | the same |
 | Interface | `san_vpn` (Wintun) | `sanvpn0` (TUN) |
 | Names, while `up` runs | an NRPT rule with the comment `san_vpn` | systemd-resolved's setting for `sanvpn0`, else a block in `/etc/hosts` |
+| A member service's copy, settings (`service.json`) and logs | `C:\ProgramData\san_vpn\<profile>` | `/etc/san_vpn/<profile>` |
+| The binary services run | `C:\Program Files\san_vpn\san_vpn.exe` | `/usr/local/bin/san_vpn` |
 
 ## Notes
 
 - **Windows firewall.** A new adapter starts in the Public profile, which blocks
   inbound traffic, even ping. `up` adds one inbound rule named `san_vpn`. It
-  allows traffic from the VPN range to this machine's VPN address only.
-  `--no-firewall` skips it.
+  allows traffic from the VPN range to this machine's VPN address only, and
+  goes away when `up` stops. `--no-firewall` skips it. On another interface
+  (a second service's), the rule and the NRPT comment are `san_vpn (<interface>)`.
+  Nothing listens on a port, so neither `up` nor the service triggers a
+  firewall prompt.
 - **Linux firewall.** `up` does not touch it. With ufw, run
   `ufw allow in on sanvpn0`.
 - **A private dev tunnel.** If you don't use `-a`, pass the token on join:
@@ -583,7 +657,9 @@ also `gs://<bucket>[/<folder>]`, which names one relay directly) and
   - For heavy transfers, move the relay to a VPS.
 - **TCP inside TCP.** The WebSocket rides TCP, so on lossy links (mobile, bad
   Wi-Fi) throughput drops more than with native WireGuard.
-- **No boot service yet.** `up` runs in a terminal.
+- **Two services without systemd-resolved share `/etc/hosts`.** On Linux
+  without systemd-resolved, two member services both write the names block
+  there; run one, or give one `--no-dns`.
 - **IPv4 only.** Names resolve to IPv4 addresses. They cover the members
   only: no reverse lookups and no other records.
 - **Only the machines running san_vpn are on the network**, not their LANs.
@@ -600,3 +676,8 @@ also `gs://<bucket>[/<folder>]`, which names one relay directly) and
   with WireGuard against an in-process relay, and `cloudrun deploy
   --on-demand` against a fake gcloud. They have not yet run against a real
   Cloud Run service with request-based billing.
+- **Member services are new.** On Linux, `service install`, status, restart,
+  a killed process coming back, logs and `uninstall --purge` ran end to end
+  under systemd in a container, with a live peer pinging through the tunnel.
+  The Windows service (SCM registration, recovery, ACLs, event log) is
+  unit-tested but has not yet been live-tested on a real Windows machine.

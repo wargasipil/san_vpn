@@ -156,4 +156,7 @@ func writeHosts(block string) error {
 // AllowInbound does nothing on Linux: there is no firewall every
 // distribution shares, and most servers accept inbound traffic on a new
 // interface already. With ufw, `ufw allow in on sanvpn0`.
-func AllowInbound(netip.Prefix, netip.Addr) error { return nil }
+func AllowInbound(string, netip.Prefix, netip.Addr) error { return nil }
+
+// RemoveInbound does nothing on Linux; AllowInbound added nothing.
+func RemoveInbound(string) error { return nil }

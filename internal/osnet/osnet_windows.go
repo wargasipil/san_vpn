@@ -23,8 +23,17 @@ import (
 // DefaultName is the adapter name Windows shows in its network list.
 const DefaultName = "san_vpn"
 
-// firewallRule names the inbound rule `up` keeps in place.
-const firewallRule = "san_vpn"
+// mark names what `up` puts in place for one tunnel interface: its inbound
+// firewall rule and the comment on its name resolution policy rule. The
+// default interface keeps the plain name it always had; another interface
+// (a second network run as a service beside the first) gets its own, so
+// taking one tunnel down never removes the other's.
+func mark(iface string) string {
+	if iface == "" || iface == DefaultName {
+		return "san_vpn"
+	}
+	return "san_vpn (" + iface + ")"
+}
 
 // wintunDLL is the Wintun driver library, from wintun.net, fetched and checked
 // by build.ps1 / build.sh. Embedding it keeps san_vpn one file to copy.
@@ -137,11 +146,11 @@ func cleanupStaleAddress(family winipcfg.AddressFamily, addr netip.Addr) {
 	}
 }
 
-// nrptComment marks the name resolution policy rules san_vpn owns.
-const nrptComment = "san_vpn"
-
-// removeNRPT drops every rule san_vpn added, including one a crashed `up` left.
-const removeNRPT = `Get-DnsClientNrptRule | Where-Object { $_.Comment -eq '` + nrptComment + `' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }`
+// removeNRPT drops every rule san_vpn added for one interface, including one
+// a crashed `up` left. The rules are told apart by their comment, mark(iface).
+func removeNRPT(iface string) string {
+	return `Get-DnsClientNrptRule | Where-Object { $_.Comment -eq '` + mark(iface) + `' } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }`
+}
 
 // Set sends this machine's lookups under t.Domain to t.Server, with a rule
 // in the Name Resolution Policy Table. It says how when it changed anything.
@@ -160,8 +169,8 @@ func (n *Names) Set(t *names.Table) (string, error) {
 	// Recorded before trying, so that a rule that cannot be added is not
 	// retried on every change of members; the error is logged once.
 	n.applied = want
-	script := removeNRPT + "\n" +
-		fmt.Sprintf("Add-DnsClientNrptRule -Namespace '.%s' -NameServers '%s' -Comment '%s'\n", t.Domain, t.Server, nrptComment) +
+	script := removeNRPT(n.Interface) + "\n" +
+		fmt.Sprintf("Add-DnsClientNrptRule -Namespace '.%s' -NameServers '%s' -Comment '%s'\n", t.Domain, t.Server, mark(n.Interface)) +
 		"Clear-DnsClientCache"
 	if err := powershell(script); err != nil {
 		return "", fmt.Errorf("add a name resolution policy rule for .%s: %w", t.Domain, err)
@@ -175,7 +184,7 @@ func (n *Names) Clear() error {
 		return nil
 	}
 	n.applied = ""
-	if err := powershell(removeNRPT); err != nil {
+	if err := powershell(removeNRPT(n.Interface)); err != nil {
 		return fmt.Errorf("remove the name resolution policy rule: %w", err)
 	}
 	return nil
@@ -201,15 +210,30 @@ func powershell(script string) error {
 // A new adapter lands in the Public firewall profile, which blocks inbound
 // traffic -- even ping -- so a mesh that only dials out would look broken. The
 // rule is scoped to traffic from the overlay to our own overlay address, so it
-// opens nothing on any other network.
-func AllowInbound(network netip.Prefix, self netip.Addr) error {
-	_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+firewallRule).Run()
+// opens nothing on any other network. Each tunnel interface has its own rule,
+// which RemoveInbound takes away when the tunnel goes down.
+func AllowInbound(iface string, network netip.Prefix, self netip.Addr) error {
+	_ = RemoveInbound(iface)
 	out, err := exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
-		"name="+firewallRule, "dir=in", "action=allow", "protocol=any", "profile=any",
+		"name="+mark(iface), "dir=in", "action=allow", "protocol=any", "profile=any",
 		"localip="+self.String(), "remoteip="+network.Masked().String(),
 		"description=san_vpn: traffic from the other members of the VPN").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("add firewall rule: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// RemoveInbound takes away the rule AllowInbound added for iface. A rule that
+// is not there is no error. netsh says "no rules match" in the language of
+// Windows, so whether the rule exists is asked first, by exit code.
+func RemoveInbound(iface string) error {
+	if exec.Command("netsh", "advfirewall", "firewall", "show", "rule", "name="+mark(iface)).Run() != nil {
+		return nil // no such rule
+	}
+	out, err := exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+mark(iface)).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("remove firewall rule %q: %v: %s", mark(iface), err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

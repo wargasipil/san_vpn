@@ -42,7 +42,7 @@ var version = "dev"
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := root(os.Stdout).Run(ctx, os.Args); err != nil {
+	if err := root(os.Stdout).Run(ctx, os.Args); err != nil && !errors.Is(err, errRelaunched) {
 		fmt.Fprintf(os.Stderr, "san_vpn: %v\n", err)
 		os.Exit(1)
 	}
@@ -71,7 +71,7 @@ func root(out io.Writer) *cli.Command {
 			}
 			return ctx, nil
 		},
-		Commands: []*cli.Command{setupCommand(), cloudrunCommand(), relayCommand(), joinCommand(), upCommand(), statusCommand(), profileCommand(), updateCommand()},
+		Commands: []*cli.Command{setupCommand(), cloudrunCommand(), relayCommand(), joinCommand(), upCommand(), statusCommand(), profileCommand(), serviceCommand(), updateCommand()},
 	}
 }
 
@@ -597,6 +597,11 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 		}
 		return fmt.Errorf("san_vpn up is already running on profile %q (pid %d); stop it first, one profile is up at a time", run, st.PID)
 	}
+	// Nor beside the service: the same key twice, or two tunnels on one
+	// interface, would fight.
+	if err := serviceConflict(services(), profile, cmd.String("interface")); err != nil {
+		return err
+	}
 	pdir := state.ProfileDir(dir, profile)
 	var cfg node.Config
 	if err := state.Load(filepath.Join(pdir, state.NodeFile), &cfg); err != nil {
@@ -616,19 +621,45 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 			return err
 		}
 	}
-	if cfg.Idle > 0 {
-		log.Info("on demand: the relay connection closes when idle and opens when needed", "idle", time.Duration(cfg.Idle), "poll", pollOf(&cfg))
-	}
-	mtu := int(cmd.Int("mtu"))
+	return bringUp(ctx, &cfg, upOptions{
+		Dir:        pdir,
+		Profile:    profile,
+		Interface:  cmd.String("interface"),
+		MTU:        int(cmd.Int("mtu")),
+		NoFirewall: cmd.Bool("no-firewall"),
+		NoDNS:      cmd.Bool("no-dns"),
+	}, log)
+}
 
-	dev, err := osnet.Create(cmd.String("interface"), mtu, cfg.PrivateKey.Public())
+// upOptions are how `up` -- typed, or run by the service -- brings a
+// membership up.
+type upOptions struct {
+	// Dir holds the membership's node.json; status.json is kept beside it.
+	Dir        string
+	Profile    string
+	Interface  string
+	MTU        int
+	NoFirewall bool
+	NoDNS      bool
+}
+
+// bringUp puts the membership cfg on the network and keeps it there until ctx
+// ends, then takes down everything it put in place: the tunnel interface,
+// the firewall rule and the name resolution.
+func bringUp(ctx context.Context, cfg *node.Config, o upOptions, log *slog.Logger) error {
+	if cfg.Idle > 0 {
+		log.Info("on demand: the relay connection closes when idle and opens when needed", "idle", time.Duration(cfg.Idle), "poll", pollOf(cfg))
+	}
+	mtu := o.MTU
+
+	dev, err := osnet.Create(o.Interface, mtu, cfg.PrivateKey.Public())
 	if err != nil {
 		return err
 	}
 	changed := make(chan struct{}, 1)
 	namesChanged := make(chan struct{}, 1)
-	withNames := !cmd.Bool("no-dns")
-	n, err := node.New(node.Options{Config: &cfg, TUN: dev, Log: log, Names: withNames, Idle: time.Duration(cfg.Idle), Poll: time.Duration(cfg.IdlePoll), OnChange: func() {
+	withNames := !o.NoDNS
+	n, err := node.New(node.Options{Config: cfg, TUN: dev, Log: log, Names: withNames, Idle: time.Duration(cfg.Idle), Poll: time.Duration(cfg.IdlePoll), OnChange: func() {
 		poke(changed)
 		poke(namesChanged)
 	}})
@@ -642,14 +673,19 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 		_ = n.Run(cancelled) // closes the device
 		return err
 	}
-	if !cmd.Bool("no-firewall") {
-		if err := osnet.AllowInbound(cfg.Network, cfg.IP); err != nil {
+	if !o.NoFirewall {
+		if err := osnet.AllowInbound(o.Interface, cfg.Network, cfg.IP); err != nil {
 			log.Warn("other members may not reach this machine", "err", err)
 		}
+		defer func() {
+			if err := osnet.RemoveInbound(o.Interface); err != nil {
+				log.Warn("firewall", "err", err)
+			}
+		}()
 	}
-	log.Info("san_vpn up", "name", cfg.Name, "address", cfg.Prefix(), "interface", cmd.String("interface"), "profile", profile)
+	log.Info("san_vpn up", "name", cfg.Name, "address", cfg.Prefix(), "interface", o.Interface, "profile", o.Profile)
 
-	statusPath := filepath.Join(pdir, state.StatusFile)
+	statusPath := filepath.Join(o.Dir, state.StatusFile)
 	go func() {
 		t := time.NewTicker(2 * time.Second)
 		defer t.Stop()
@@ -795,6 +831,13 @@ func runStatus(_ context.Context, cmd *cli.Command) error {
 	if profilesInUse(dir) {
 		label = ", profile " + profile
 	}
+	start := upFor(dir, profile)
+	// A profile run as a service is shown from the service's own copy.
+	if sp, ok := statusService(cmd, dir, profile); ok {
+		profile, pdir = sp, services().dir(sp)
+		label = ", profile " + sp + ", service"
+		start = "san_vpn service start" + profileArg(sp)
+	}
 
 	w := cmd.Root().Writer
 	var st node.Status
@@ -805,7 +848,7 @@ func runStatus(_ context.Context, cmd *cli.Command) error {
 		err = state.Load(filepath.Join(pdir, state.NodeFile), &cfg)
 		switch {
 		case err == nil:
-			fmt.Fprintf(w, "%s (%s%s) is not running; start it with: %s\n", cfg.Name, cfg.Prefix(), label, upFor(dir, profile))
+			fmt.Fprintf(w, "%s (%s%s) is not running; start it with: %s\n", cfg.Name, cfg.Prefix(), label, start)
 			return nil
 		case errors.Is(err, os.ErrNotExist):
 			fmt.Fprintln(w, notJoined(dir, profile))
@@ -818,11 +861,41 @@ func runStatus(_ context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	return printStatus(w, st, profile, label, cmd.Bool("json"))
+}
+
+// statusService says whether `status` should show profile's service rather
+// than a typed `up`: when none runs on profile and profile has a service, or
+// -- no --profile given -- another profile's service runs.
+func statusService(cmd *cli.Command, dir, profile string) (string, bool) {
+	e := services()
+	if e.m.Supported() != nil {
+		return "", false
+	}
+	if run, _, ok := runningProfile(dir); ok && run == profile {
+		return "", false
+	}
+	if st, err := e.m.State(e.name(profile)); err == nil && st != svcNotInstalled {
+		return profile, true
+	}
+	if cmd.String("profile") == "" {
+		for _, p := range e.installed() {
+			if st, err := e.m.State(e.name(p)); err == nil && st.active() {
+				return p, true
+			}
+		}
+	}
+	return "", false
+}
+
+// printStatus shows the status a running `up` keeps; label names the profile
+// when that helps.
+func printStatus(w io.Writer, st node.Status, profile, label string, asJSON bool) error {
 	if age := time.Since(st.Updated); age > staleAfter {
 		fmt.Fprintf(w, "%s (%s%s) is not running (last seen %s ago)\n", st.Name, st.IP, label, age.Round(time.Second))
 		return nil
 	}
-	if cmd.Bool("json") {
+	if asJSON {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(struct {
@@ -832,7 +905,9 @@ func runStatus(_ context.Context, cmd *cli.Command) error {
 	}
 
 	fmt.Fprintf(w, "%s  %s/%d  ", st.Name, st.IP, st.Network.Bits())
-	if label != "" {
+	if strings.HasSuffix(label, ", service") {
+		fmt.Fprintf(w, "profile %s (service)  ", profile)
+	} else if label != "" {
 		fmt.Fprintf(w, "profile %s  ", profile)
 	}
 	switch {

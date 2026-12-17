@@ -24,7 +24,9 @@ func Create(string, int, wire.Key) (tun.Device, error) { return nil, errUnsuppor
 
 func Configure(tun.Device, netip.Prefix, int) error { return errUnsupported }
 
-func AllowInbound(netip.Prefix, netip.Addr) error { return nil }
+func AllowInbound(string, netip.Prefix, netip.Addr) error { return nil }
+
+func RemoveInbound(string) error { return nil }
 
 func (n *Names) Set(*names.Table) (string, error) { return "", errUnsupported }
 
