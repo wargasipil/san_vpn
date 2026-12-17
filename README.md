@@ -152,6 +152,11 @@ san_vpn relay invite jakarta-vps
 Each invite is a `sanvpn1_...` string. It can be used once and expires after 24
 hours (`--ttl` to change). Send it the way you would send a password.
 
+In a terminal, the invite is also drawn as a QR code, for a phone to scan
+with the San VPN app (see [`android/README.md`](android/README.md)).
+Output into a file or a pipe gets the text only; `--qr` forces the code,
+`--qr=false` leaves it out.
+
 **4. Join and connect each machine.** Use an administrator terminal on Windows,
 or `sudo` on Linux:
 
@@ -584,7 +589,7 @@ it.
 | `setup check [--json] [--profile P] [--relay R]` | any | Check the relay and its tunnel, and/or this member, end to end. |
 | `relay init [--url U] [--network N] [--domain D] [--relay R]` | relay | Create the relay key and network (default `10.77.0.0/24`, names under `vpn`). Run it again to change the URL or the domain; the key is kept. A new `--relay` name makes another relay. |
 | `relay run [--listen A] [--no-tunnel] [--session-limit D] [--relay R]` | relay | Serve the relay (default `127.0.0.1:8443`, or `:$PORT` when `PORT` is set), and host the dev tunnel that `setup init` made. With `--session-limit`, members renew their connections before a front cuts them. |
-| `relay invite <name> [--ttl D] [--relay R]` | relay | Print a one-time invite, and the relay URL it is for. Names are lowercase letters, digits and `-`. |
+| `relay invite <name> [--ttl D] [--qr] [--relay R]` | relay | Print a one-time invite, and the relay URL it is for; in a terminal also as a QR code for the phone app. Names are lowercase letters, digits and `-`. |
 | `relay list [--json] [--relay R]` | relay | List members and invites still waiting. |
 | `relay remove <name> [--relay R]` | relay | Remove a member or an invite. A running relay disconnects the member within seconds, and the other members drop it. |
 | `relay profile list [--json]` | relay | The relays this machine looks after, their URLs and members, and the one the relay commands use. |

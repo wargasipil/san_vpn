@@ -58,6 +58,15 @@ type Options struct {
 	// Poll is how often a sleeping node asks the relay whether anyone
 	// wants it. Zero means DefaultPoll.
 	Poll time.Duration
+	// ForwardDNS, with Names, sends the queries for names outside the
+	// members' domain on to a real name server instead of refusing them:
+	// for a phone, whose every lookup goes to the network's DNS address
+	// (names.InterceptForward). Nil refuses them, as on a desktop, whose
+	// operating system sends only the members' domain there.
+	ForwardDNS names.Forward
+	// Domain is the members' domain until the first member list names it,
+	// for ForwardDNS; empty means wire.DefaultDomain.
+	Domain string
 }
 
 // DefaultIdle and DefaultPoll are the on-demand settings `up` offers.
@@ -81,6 +90,10 @@ type Node struct {
 	idleClose atomic.Bool
 	// warned is the last poll problem logged, so each is said once.
 	warned atomic.Pointer[string]
+	// kicks counts Reconnect calls; kick wakes whoever waits on one. A
+	// session or backoff wait that started before the latest kick ends.
+	kicks atomic.Uint64
+	kick  chan struct{}
 
 	mu        sync.Mutex
 	asleep    bool      // on demand, with the relay connection closed
@@ -112,11 +125,20 @@ func New(o Options) (*Node, error) {
 	if o.Idle < 0 {
 		o.Idle = 0
 	}
-	n := &Node{o: o, log: o.Log, bind: newRelayBind(), peers: map[wire.Key]netip.Addr{}, conns: map[wire.Key]uint64{}}
+	n := &Node{o: o, log: o.Log, bind: newRelayBind(), peers: map[wire.Key]netip.Addr{}, conns: map[wire.Key]uint64{},
+		kick: make(chan struct{}, 1)}
 
 	dev := o.TUN
 	if server, ok := wire.DNSAddr(o.Config.Network); o.Names && ok && server != o.Config.IP {
-		dev = names.Intercept(dev, server, n.names.Load)
+		if o.ForwardDNS != nil {
+			domain := o.Domain
+			if domain == "" {
+				domain = wire.DefaultDomain
+			}
+			dev = names.InterceptForward(dev, server, n.names.Load, domain, o.ForwardDNS)
+		} else {
+			dev = names.Intercept(dev, server, n.names.Load)
+		}
 	}
 	wglog := o.Log.With("component", "wireguard")
 	n.dev = device.NewDevice(dev, n.bind, &device.Logger{
@@ -146,6 +168,7 @@ func (n *Node) Run(ctx context.Context) error {
 	var resume uint64
 	for {
 		start := time.Now()
+		gen := n.kicks.Load()
 		l, err := n.connect(ctx, resume)
 		// A node woken by a packet queued what it had to send; from here on,
 		// without a connection, sends fail as usual again.
@@ -155,7 +178,7 @@ func (n *Node) Run(ctx context.Context) error {
 			n.setConnected(true, resume)
 			resume = 0
 			for l != nil {
-				l, err = n.session(ctx, l)
+				l, err = n.session(ctx, l, gen)
 			}
 			n.setConnected(false, 0)
 		}
@@ -176,17 +199,72 @@ func (n *Node) Run(ctx context.Context) error {
 			backoff = backoffMin
 			continue
 		}
+		if n.kicks.Load() != gen {
+			// Reconnect: the phone changed networks. Dial again at once,
+			// over the new one; not an error.
+			n.log.Info("the network changed; reconnecting to the relay")
+			backoff = backoffMin
+			continue
+		}
 		n.setError(err)
 		n.log.Warn("relay connection lost", "err", err)
 		if time.Since(start) > time.Minute {
 			backoff = backoffMin
 		}
-		select {
-		case <-ctx.Done():
+		if !n.wait(ctx, jitter(backoff), n.kicks.Load()) {
 			return nil
-		case <-time.After(jitter(backoff)):
 		}
 		backoff = min(backoff*2, backoffMax)
+	}
+}
+
+// Reconnect drops the relay connection and dials again at once, also
+// cutting a backoff wait short: for a phone whose network changed (Wi-Fi
+// to mobile data), where the old connection is dead but would take the
+// keepalive's timeout to notice. A sleeping on-demand node stays asleep;
+// its next poll already goes over the new network.
+func (n *Node) Reconnect() {
+	n.kicks.Add(1)
+	select {
+	case n.kick <- struct{}{}:
+	default:
+	}
+}
+
+// kicked reports whether Reconnect was called since gen.
+func (n *Node) kicked(gen uint64) bool { return n.kicks.Load() != gen }
+
+// wait sleeps for d, and says false when ctx ended. A Reconnect after gen
+// ends it early.
+func (n *Node) wait(ctx context.Context, d time.Duration, gen uint64) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return true
+		case <-n.kick:
+			if n.kicked(gen) {
+				return true
+			}
+		}
+	}
+}
+
+// watchKick cancels a session when Reconnect is called after gen.
+func (n *Node) watchKick(ctx context.Context, cancel context.CancelFunc, gen uint64) {
+	for {
+		if n.kicked(gen) {
+			cancel()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-n.kick:
+		}
 	}
 }
 
@@ -252,14 +330,15 @@ func (n *Node) connect(ctx context.Context, resume uint64) (*link, error) {
 // session carries traffic over one connection until it fails, or until a
 // renewal has replaced it; then it returns the new connection to carry on
 // with.
-func (n *Node) session(ctx context.Context, l *link) (*link, error) {
+func (n *Node) session(ctx context.Context, l *link, gen uint64) (*link, error) {
 	c := l.c
 	defer c.CloseNow()
 
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() { defer wg.Done(); n.watchKick(sctx, cancel, gen) }()
 	go func() { defer wg.Done(); n.writeLoop(sctx, cancel, c) }()
 	go func() { defer wg.Done(); wire.Keepalive(sctx, c, wire.KeepaliveInterval, wire.KeepaliveTimeout) }()
 	if n.o.Idle > 0 {
@@ -290,6 +369,12 @@ func (n *Node) session(ctx context.Context, l *link) (*link, error) {
 			_ = next.c.CloseNow() // a renewal that raced the idle close
 		}
 		return nil, errIdle
+	}
+	if n.kicked(gen) {
+		if next != nil {
+			_ = next.c.CloseNow() // a renewal on the old network
+		}
+		return nil, err
 	}
 	if next != nil {
 		return next, nil

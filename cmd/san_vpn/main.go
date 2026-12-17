@@ -110,6 +110,7 @@ func relayCommand() *cli.Command {
 				ArgsUsage: "<name>",
 				Flags: []cli.Flag{
 					&cli.DurationFlag{Name: "ttl", Value: relay.DefaultInviteTTL, Usage: "how long the invite stays usable"},
+					&cli.BoolFlag{Name: "qr", Usage: "also print the invite as a QR code, for the San VPN app on a phone to scan (default: on when the output is a terminal; --qr=false turns it off)"},
 					relayFlag(),
 				},
 				Action: runRelayInvite,
@@ -333,6 +334,15 @@ func runRelayInvite(ctx context.Context, cmd *cli.Command) error {
 		to = fmt.Sprintf("relay %q", label)
 	}
 	fmt.Fprintf(w, "Invite for %q to %s at %s, usable once until %s:\n\n%s\n\n", name, to, st.URL, inv.Expires.Local().Format("2006-01-02 15:04"), blob)
+	// A phone scans it off the screen; a file or a pipe gets the text only.
+	if showQR := cmd.Bool("qr"); showQR || (!cmd.IsSet("qr") && isTerminal(w)) {
+		fmt.Fprintln(w, "On a phone, scan this with the San VPN app (Join):")
+		fmt.Fprintln(w)
+		if err := writeQR(w, blob); err != nil {
+			return fmt.Errorf("qr code: %w", err)
+		}
+		fmt.Fprintln(w)
+	}
 	fmt.Fprintln(w, "On the new machine, from an administrator terminal (sudo on Linux):")
 	fmt.Fprintln(w, "  san_vpn join <invite>")
 	fmt.Fprintln(w, "  san_vpn up")
