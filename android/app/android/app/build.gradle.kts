@@ -11,7 +11,7 @@ plugins {
 val releaseKeystore: String? = System.getenv("SANVPN_KEYSTORE")?.takeIf { it.isNotBlank() }
 
 android {
-    namespace = "id.getresolved.sanvpn"
+    namespace = "com.wargasipil.sanvpn"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -21,7 +21,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "id.getresolved.sanvpn"
+        applicationId = "com.wargasipil.sanvpn"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         // From the san_vpn version: builder.sh and the release workflow pass

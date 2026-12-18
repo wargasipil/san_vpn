@@ -1,4 +1,4 @@
-package id.getresolved.sanvpn
+package com.wargasipil.sanvpn
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

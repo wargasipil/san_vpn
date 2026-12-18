@@ -84,7 +84,7 @@ until the next reboot, on mobile data too.
 
 ## The app
 
-Package `id.getresolved.sanvpn`, Android 7.0 (API 24) and up, arm64 and
+Package `com.wargasipil.sanvpn`, Android 7.0 (API 24) and up, arm64 and
 32-bit ARM. Four screens, as in the accepted mockup, with a bottom bar
 Connect / Members / Settings once the phone has joined:
 
@@ -101,9 +101,9 @@ golden tests: `android/app/test/goldens/{join,connect,members,settings}.png`.
 How the pieces talk:
 
 ```
- Flutter (lib/)                Kotlin (android/app/src/main/kotlin/id/getresolved/sanvpn)
- VpnController ── MethodChannel "id.getresolved.sanvpn/core" ──► MainActivity ──► Mobile (Go)
-               ◄── EventChannel "id.getresolved.sanvpn/events" ── Core (Callback.onEvent)
+ Flutter (lib/)                Kotlin (android/app/src/main/kotlin/com/wargasipil/sanvpn)
+ VpnController ── MethodChannel "com.wargasipil.sanvpn/core" ──► MainActivity ──► Mobile (Go)
+               ◄── EventChannel "com.wargasipil.sanvpn/events" ── Core (Callback.onEvent)
                                                                 SanVpnService (VpnService)
                                                                   establish() → fd → Mobile.up
                                                                   protect(fd) for Go's sockets
@@ -289,7 +289,7 @@ $env:SANVPN_KEYSTORE="/src/android/build/san_vpn-release.jks"; $env:SANVPN_KEYST
 docker compose -f android/compose.yaml run --rm -e VERSION=v0.8.0 builder release
 ```
 
-The build is Play-ready: `applicationId id.getresolved.sanvpn`, increasing
+The build is Play-ready: `applicationId com.wargasipil.sanvpn`, increasing
 versionCodes, R8 with keep rules for the Go core (`proguard-rules.pro`).
 For Google Play, upload an app bundle instead (`flutter build appbundle`
 with the same variables) once the developer account exists.

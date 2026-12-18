@@ -64,8 +64,8 @@ abstract class VpnApi {
 
 /// The real one: MainActivity's channels.
 class ChannelVpnApi implements VpnApi {
-  static const _m = MethodChannel('id.getresolved.sanvpn/core');
-  static const _e = EventChannel('id.getresolved.sanvpn/events');
+  static const _m = MethodChannel('com.wargasipil.sanvpn/core');
+  static const _e = EventChannel('com.wargasipil.sanvpn/events');
 
   Future<T> _call<T>(String method, [Map<String, Object?>? args]) async =>
       (await _m.invokeMethod<T>(method, args)) as T;

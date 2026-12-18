@@ -1,4 +1,4 @@
-package id.getresolved.sanvpn
+package com.wargasipil.sanvpn
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec

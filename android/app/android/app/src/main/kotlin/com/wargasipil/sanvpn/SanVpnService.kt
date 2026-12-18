@@ -1,4 +1,4 @@
-package id.getresolved.sanvpn
+package com.wargasipil.sanvpn
 
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -26,9 +26,9 @@ import java.util.concurrent.Executors
  */
 class SanVpnService : VpnService() {
     companion object {
-        const val ACTION_START = "id.getresolved.sanvpn.START"
-        const val ACTION_STOP = "id.getresolved.sanvpn.STOP"
-        const val ACTION_RESTART = "id.getresolved.sanvpn.RESTART"
+        const val ACTION_START = "com.wargasipil.sanvpn.START"
+        const val ACTION_STOP = "com.wargasipil.sanvpn.STOP"
+        const val ACTION_RESTART = "com.wargasipil.sanvpn.RESTART"
         private const val TAG = "SanVpnService"
     }
 

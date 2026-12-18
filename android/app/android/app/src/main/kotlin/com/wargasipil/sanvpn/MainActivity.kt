@@ -1,4 +1,4 @@
-package id.getresolved.sanvpn
+package com.wargasipil.sanvpn
 
 import android.Manifest
 import android.content.Context
@@ -25,8 +25,8 @@ import java.util.concurrent.Executors
  */
 class MainActivity : FlutterActivity() {
     companion object {
-        const val METHODS = "id.getresolved.sanvpn/core"
-        const val EVENTS = "id.getresolved.sanvpn/events"
+        const val METHODS = "com.wargasipil.sanvpn/core"
+        const val EVENTS = "com.wargasipil.sanvpn/events"
         private const val REQ_VPN = 7701
         private const val REQ_NOTIFY = 7702
         private const val UI_PREFS = "sanvpn_ui"

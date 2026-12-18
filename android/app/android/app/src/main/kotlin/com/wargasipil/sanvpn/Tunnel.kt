@@ -1,4 +1,4 @@
-package id.getresolved.sanvpn
+package com.wargasipil.sanvpn
 
 import org.json.JSONObject
 

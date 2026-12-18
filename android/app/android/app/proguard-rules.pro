@@ -2,4 +2,4 @@
 # name, so R8 must neither rename nor drop them.
 -keep class go.** { *; }
 -keep class com.wargasipil.sanvpn.** { *; }
--keep class id.getresolved.sanvpn.CoreCallback { *; }
+-keep class com.wargasipil.sanvpn.CoreCallback { *; }
