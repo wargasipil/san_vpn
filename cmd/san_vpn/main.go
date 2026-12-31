@@ -28,6 +28,7 @@ import (
 
 	"github.com/wargasipil/san_vpn/internal/devtunnel"
 	"github.com/wargasipil/san_vpn/internal/invite"
+	"github.com/wargasipil/san_vpn/internal/member"
 	"github.com/wargasipil/san_vpn/internal/node"
 	"github.com/wargasipil/san_vpn/internal/osnet"
 	"github.com/wargasipil/san_vpn/internal/relay"
@@ -535,25 +536,8 @@ func runJoin(ctx context.Context, cmd *cli.Command) error {
 	// will run as. Unelevated -- only possible with an explicit --state, for
 	// trying things out -- it stays private to this user instead, or the user
 	// could not read back what they just wrote.
-	if err := state.EnsureDir(dir, osnet.Elevated()); err != nil {
+	if err := state.SaveJoined(dir, profile, cfg, osnet.Elevated()); err != nil {
 		return err
-	}
-	if pdir != dir {
-		if err := state.EnsureDir(pdir, osnet.Elevated()); err != nil {
-			return err
-		}
-	}
-	if err := state.Save(path, cfg); err != nil {
-		return err
-	}
-	// The first membership is the one `up` brings up, whatever its profile is
-	// called, so `join --profile x` then `up` works on a fresh machine.
-	if cur, err := state.CurrentProfile(dir); err == nil && cur != profile {
-		if ok, err := state.Joined(dir, cur); err == nil && !ok {
-			if err := state.SetCurrentProfile(dir, profile); err != nil {
-				return err
-			}
-		}
 	}
 
 	w := cmd.Root().Writer
@@ -601,7 +585,7 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 	}
 	// One profile at a time: each would make an interface of the same name,
 	// and both networks are usually 10.77.0.0/24.
-	if run, st, ok := runningProfile(dir); ok {
+	if run, st, ok := member.Running(dir); ok {
 		if run == profile {
 			return fmt.Errorf("san_vpn up is already running (pid %d)", st.PID)
 		}
@@ -631,7 +615,7 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 			return err
 		}
 	}
-	return bringUp(ctx, &cfg, upOptions{
+	return member.Run(ctx, &cfg, member.Options{
 		Dir:        pdir,
 		Profile:    profile,
 		Interface:  cmd.String("interface"),
@@ -639,99 +623,6 @@ func runUp(ctx context.Context, cmd *cli.Command) error {
 		NoFirewall: cmd.Bool("no-firewall"),
 		NoDNS:      cmd.Bool("no-dns"),
 	}, log)
-}
-
-// upOptions are how `up` -- typed, or run by the service -- brings a
-// membership up.
-type upOptions struct {
-	// Dir holds the membership's node.json; status.json is kept beside it.
-	Dir        string
-	Profile    string
-	Interface  string
-	MTU        int
-	NoFirewall bool
-	NoDNS      bool
-}
-
-// bringUp puts the membership cfg on the network and keeps it there until ctx
-// ends, then takes down everything it put in place: the tunnel interface,
-// the firewall rule and the name resolution.
-func bringUp(ctx context.Context, cfg *node.Config, o upOptions, log *slog.Logger) error {
-	if cfg.Idle > 0 {
-		log.Info("on demand: the relay connection closes when idle and opens when needed", "idle", time.Duration(cfg.Idle), "poll", pollOf(cfg))
-	}
-	mtu := o.MTU
-
-	dev, err := osnet.Create(o.Interface, mtu, cfg.PrivateKey.Public())
-	if err != nil {
-		return err
-	}
-	changed := make(chan struct{}, 1)
-	namesChanged := make(chan struct{}, 1)
-	withNames := !o.NoDNS
-	n, err := node.New(node.Options{Config: cfg, TUN: dev, Log: log, Names: withNames, Idle: time.Duration(cfg.Idle), Poll: time.Duration(cfg.IdlePoll), OnChange: func() {
-		poke(changed)
-		poke(namesChanged)
-	}})
-	if err != nil {
-		_ = dev.Close()
-		return err
-	}
-	if err := osnet.Configure(dev, cfg.Prefix(), mtu); err != nil {
-		cancelled, cancel := context.WithCancel(ctx)
-		cancel()
-		_ = n.Run(cancelled) // closes the device
-		return err
-	}
-	if !o.NoFirewall {
-		if err := osnet.AllowInbound(o.Interface, cfg.Network, cfg.IP); err != nil {
-			log.Warn("other members may not reach this machine", "err", err)
-		}
-		defer func() {
-			if err := osnet.RemoveInbound(o.Interface); err != nil {
-				log.Warn("firewall", "err", err)
-			}
-		}()
-	}
-	log.Info("san_vpn up", "name", cfg.Name, "address", cfg.Prefix(), "interface", o.Interface, "profile", o.Profile)
-
-	statusPath := filepath.Join(o.Dir, state.StatusFile)
-	go func() {
-		t := time.NewTicker(2 * time.Second)
-		defer t.Stop()
-		for {
-			if err := state.Save(statusPath, n.Status()); err != nil {
-				log.Debug("write status", "err", err)
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			case <-changed: // connected, disconnected, new members: show it now
-			}
-		}
-	}()
-
-	runCtx, stopped := context.WithCancel(ctx)
-	namesDone := make(chan struct{})
-	var osNames *osnet.Names
-	if withNames {
-		ifname, _ := dev.Name()
-		osNames = &osnet.Names{Interface: ifname}
-		go func() { defer close(namesDone); keepNames(runCtx, n, osNames, namesChanged, log) }()
-	} else {
-		close(namesDone)
-	}
-	err = n.Run(runCtx)
-	stopped()
-	<-namesDone
-	if osNames != nil {
-		if err := osNames.Clear(); err != nil {
-			log.Warn("names", "err", err)
-		}
-	}
-	_ = os.Remove(statusPath)
-	return err
 }
 
 // Bounds for the on-demand flags. A shorter idle time would close and reopen
@@ -773,46 +664,6 @@ func onDemandFlags(cmd *cli.Command, cfg *node.Config) (bool, error) {
 	return changed, nil
 }
 
-// pollOf is how often a sleeping node with cfg polls.
-func pollOf(cfg *node.Config) time.Duration {
-	if cfg.IdlePoll > 0 {
-		return time.Duration(cfg.IdlePoll)
-	}
-	return node.DefaultPoll
-}
-
-func poke(c chan struct{}) {
-	select {
-	case c <- struct{}{}:
-	default:
-	}
-}
-
-// keepNames points this machine's lookups of the members' names at the node,
-// and keeps them current as members come and go, until ctx ends.
-func keepNames(ctx context.Context, n *node.Node, on *osnet.Names, changed <-chan struct{}, log *slog.Logger) {
-	said := false
-	for {
-		if t := n.Names(); t != nil {
-			how, err := on.Set(t)
-			switch {
-			case err != nil:
-				log.Warn("this machine may not resolve the members' names", "err", err)
-			case how != "" && !said:
-				said = true
-				log.Info("members' names resolve", "domain", t.Domain, "dns", t.Server, "via", how)
-			case how != "":
-				log.Debug("members' names updated", "via", how)
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-changed:
-		}
-	}
-}
-
 func statusCommand() *cli.Command {
 	return &cli.Command{
 		Name:   "status",
@@ -821,10 +672,6 @@ func statusCommand() *cli.Command {
 		Action: runStatus,
 	}
 }
-
-// staleAfter is how old the status file may be before `up` is presumed dead;
-// a running node rewrites it every two seconds.
-const staleAfter = 10 * time.Second
 
 func runStatus(_ context.Context, cmd *cli.Command) error {
 	dir, _, err := nodeDir(cmd)
@@ -882,7 +729,7 @@ func statusService(cmd *cli.Command, dir, profile string) (string, bool) {
 	if e.m.Supported() != nil {
 		return "", false
 	}
-	if run, _, ok := runningProfile(dir); ok && run == profile {
+	if run, _, ok := member.Running(dir); ok && run == profile {
 		return "", false
 	}
 	if st, err := e.m.State(e.name(profile)); err == nil && st != svcNotInstalled {
@@ -901,7 +748,7 @@ func statusService(cmd *cli.Command, dir, profile string) (string, bool) {
 // printStatus shows the status a running `up` keeps; label names the profile
 // when that helps.
 func printStatus(w io.Writer, st node.Status, profile, label string, asJSON bool) error {
-	if age := time.Since(st.Updated); age > staleAfter {
+	if age := time.Since(st.Updated); age > member.StaleAfter {
 		fmt.Fprintf(w, "%s (%s%s) is not running (last seen %s ago)\n", st.Name, st.IP, label, age.Round(time.Second))
 		return nil
 	}

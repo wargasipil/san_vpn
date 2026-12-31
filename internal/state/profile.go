@@ -117,6 +117,36 @@ func SetCurrentProfile(nodeDir, name string) error {
 	return Save(filepath.Join(nodeDir, ProfileFile), profileChoice{Current: name})
 }
 
+// SaveJoined keeps a new membership cfg as profile name's node.json in the
+// node directory nodeDir, as `san_vpn join` and the desktop app do. It
+// creates the folders first; with admins set they are locked to
+// administrators (EnsureDir). The first membership becomes the current
+// profile whatever it is called, so `join --profile x` then `up` works on a
+// fresh machine: name becomes current when the current profile holds no
+// membership.
+func SaveJoined(nodeDir, name string, cfg any, admins bool) error {
+	pdir := ProfileDir(nodeDir, name)
+	if err := EnsureDir(nodeDir, admins); err != nil {
+		return err
+	}
+	if pdir != nodeDir {
+		if err := EnsureDir(pdir, admins); err != nil {
+			return err
+		}
+	}
+	if err := Save(filepath.Join(pdir, NodeFile), cfg); err != nil {
+		return err
+	}
+	if cur, err := CurrentProfile(nodeDir); err == nil && cur != name {
+		if ok, err := Joined(nodeDir, cur); err == nil && !ok {
+			if err := SetCurrentProfile(nodeDir, name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // RenameProfile moves the membership in profile from to profile to, which
 // must hold none, and keeps the current choice pointing at it. A status.json
 // left behind is dropped: the caller makes sure `up` is not running on from,

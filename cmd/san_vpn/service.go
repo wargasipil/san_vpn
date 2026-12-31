@@ -15,6 +15,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/wargasipil/san_vpn/internal/member"
 	"github.com/wargasipil/san_vpn/internal/node"
 	"github.com/wargasipil/san_vpn/internal/osnet"
 	"github.com/wargasipil/san_vpn/internal/state"
@@ -333,7 +334,7 @@ func runServiceInstall(ctx context.Context, cmd *cli.Command) error {
 	if err := src.Validate(); err != nil {
 		return err
 	}
-	if run, st, ok := runningProfile(dir); ok {
+	if run, st, ok := member.Running(dir); ok {
 		return fmt.Errorf("san_vpn up is running on profile %q (pid %d); stop it first, so it and the service do not fight over the tunnel", run, st.PID)
 	}
 
@@ -600,7 +601,7 @@ func runServiceStart(ctx context.Context, cmd *cli.Command) error {
 		}
 		dir, _, err := nodeDir(cmd)
 		if err == nil {
-			if run, ust, ok := runningProfile(dir); ok {
+			if run, ust, ok := member.Running(dir); ok {
 				return "", fmt.Errorf("san_vpn up is running on profile %q (pid %d); stop it first", run, ust.PID)
 			}
 		}
@@ -761,7 +762,7 @@ func serveProfile(ctx context.Context, e *serviceEnv, profile string, log *slog.
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	return bringUp(ctx, &cfg, upOptions{
+	return member.Run(ctx, &cfg, member.Options{
 		Dir:        sdir,
 		Profile:    profile,
 		Interface:  sc.Interface,

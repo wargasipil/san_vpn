@@ -13,6 +13,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/wargasipil/san_vpn/internal/devtunnel"
+	"github.com/wargasipil/san_vpn/internal/member"
 	"github.com/wargasipil/san_vpn/internal/setup"
 	"github.com/wargasipil/san_vpn/internal/state"
 )
@@ -163,7 +164,7 @@ func runSetupCheck(ctx context.Context, cmd *cli.Command) error {
 			}
 			return devtunnel.New(p, nil, io.Discard, io.Discard), nil
 		},
-		StaleAfter: staleAfter,
+		StaleAfter: member.StaleAfter,
 	})
 
 	w := cmd.Root().Writer

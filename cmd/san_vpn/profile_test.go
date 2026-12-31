@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wargasipil/san_vpn/internal/member"
 	"github.com/wargasipil/san_vpn/internal/node"
 	"github.com/wargasipil/san_vpn/internal/relay"
 	"github.com/wargasipil/san_vpn/internal/state"
@@ -174,7 +175,7 @@ func TestProfileWhileRunning(t *testing.T) {
 	if _, err := run(t, "--state", nodeDir, "profile", "rename", "cloudrun", "cr"); err == nil || !strings.Contains(err.Error(), "stop it first") {
 		t.Fatalf("renamed the running profile: %v", err)
 	}
-	if name, _, ok := runningProfile(nodeDir); !ok || name != "cloudrun" {
+	if name, _, ok := member.Running(nodeDir); !ok || name != "cloudrun" {
 		t.Fatalf("running profile %q, %v", name, ok)
 	}
 }

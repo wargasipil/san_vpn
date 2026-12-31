@@ -133,3 +133,30 @@ func TestRenameProfile(t *testing.T) {
 		t.Fatalf("current profile %q, want default", cur)
 	}
 }
+
+// The first membership becomes current whatever it is called; later ones
+// leave the choice alone.
+func TestSaveJoined(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node") // not there yet
+	if err := state.SaveJoined(dir, "cloudrun", map[string]string{"name": "home"}, false); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	if err := state.Load(filepath.Join(dir, "profiles", "cloudrun", state.NodeFile), &got); err != nil || got["name"] != "home" {
+		t.Fatalf("node.json: %v, %v", got, err)
+	}
+	if cur, _ := state.CurrentProfile(dir); cur != "cloudrun" {
+		t.Fatalf("current profile %q, want the first one joined, cloudrun", cur)
+	}
+	for _, p := range []string{state.DefaultProfile, "lab"} {
+		if err := state.SaveJoined(dir, p, map[string]string{"name": p}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := profiles(t, dir), []string{"default", "cloudrun", "lab"}; !slices.Equal(got, want) {
+		t.Fatalf("profiles %v, want %v", got, want)
+	}
+	if cur, _ := state.CurrentProfile(dir); cur != "cloudrun" {
+		t.Fatalf("current profile %q, want cloudrun still", cur)
+	}
+}

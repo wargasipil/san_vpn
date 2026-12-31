@@ -11,10 +11,10 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/wargasipil/san_vpn/internal/member"
 	"github.com/wargasipil/san_vpn/internal/node"
 	"github.com/wargasipil/san_vpn/internal/state"
 )
@@ -62,32 +62,11 @@ func memberProfile(cmd *cli.Command, dir string, preferRunning bool) (string, er
 		return name, state.ValidProfile(name)
 	}
 	if preferRunning {
-		if name, _, ok := runningProfile(dir); ok {
+		if name, _, ok := member.Running(dir); ok {
 			return name, nil
 		}
 	}
 	return state.CurrentProfile(dir)
-}
-
-// upStatus reads the status `up` keeps in a profile's directory, and says
-// whether it is fresh: whether `up` is running on that profile.
-func upStatus(pdir string) (node.Status, bool) {
-	var st node.Status
-	if err := state.Load(filepath.Join(pdir, state.StatusFile), &st); err != nil {
-		return st, false
-	}
-	return st, time.Since(st.Updated) <= staleAfter
-}
-
-// runningProfile is the profile `up` is running on, if any.
-func runningProfile(dir string) (string, node.Status, bool) {
-	names, _ := state.Profiles(dir)
-	for _, name := range names {
-		if st, ok := upStatus(state.ProfileDir(dir, name)); ok {
-			return name, st, true
-		}
-	}
-	return "", node.Status{}, false
 }
 
 // profilesInUse reports whether this machine has a profile besides default,
@@ -155,7 +134,7 @@ func runProfileList(_ context.Context, cmd *cli.Command) error {
 		if err := state.Load(filepath.Join(pdir, state.NodeFile), &cfg); err != nil {
 			return memberErr("san_vpn profile list", err)
 		}
-		_, running := upStatus(pdir)
+		_, running := member.Status(pdir)
 		entries = append(entries, entry{name, cfg.Name, cfg.Prefix(), cfg.RelayURL, name == cur, running})
 	}
 
@@ -225,7 +204,7 @@ func runProfileUse(_ context.Context, cmd *cli.Command) error {
 
 	w := cmd.Root().Writer
 	fmt.Fprintf(w, "san_vpn up now brings up profile %q: %s at %s, via %s\n", name, cfg.Name, cfg.Prefix(), cfg.RelayURL)
-	if run, st, ok := runningProfile(dir); ok && run != name {
+	if run, st, ok := member.Running(dir); ok && run != name {
 		fmt.Fprintf(w, "san_vpn up is still running on profile %q (pid %d); stop it and start it again to switch\n", run, st.PID)
 	}
 	return nil
@@ -247,7 +226,7 @@ func runProfileRename(_ context.Context, cmd *cli.Command) error {
 	}
 	// `up` keeps writing its status where it started; moving the membership
 	// from under it would make it look stopped.
-	if st, ok := upStatus(state.ProfileDir(dir, from)); ok {
+	if st, ok := member.Status(state.ProfileDir(dir, from)); ok {
 		return fmt.Errorf("san_vpn up is running on profile %q (pid %d); stop it first", from, st.PID)
 	}
 	if err := state.RenameProfile(dir, from, to); err != nil {
