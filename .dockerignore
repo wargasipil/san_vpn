@@ -2,3 +2,4 @@
 .github
 bin
 internal/osnet/wintun
+desktop

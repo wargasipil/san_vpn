@@ -3,10 +3,13 @@
 #   git tag -a v0.2.0 -m "san_vpn v0.2.0" && git push origin v0.2.0
 #
 # The binaries come from build.sh, the same script as a local build, stamped
-# with the tag as their version. The relay's container image, for Docker,
-# goes to ghcr.io/<owner>/san_vpn:<tag> (and :latest); Cloud Run builds its
-# own from the tag's source (`san_vpn cloudrun deploy`). A tag with a "-"
-# (v0.2.0-rc1) becomes a prerelease, and does not move :latest.
+# with the tag as their version. They include the Windows app,
+# san_vpn-desktop-windows-amd64.exe: a plain Go cross-compile from Linux
+# (CGO_ENABLED=0), with its frontend built by Node, unsigned. The relay's
+# container image, for Docker, goes to ghcr.io/<owner>/san_vpn:<tag> (and
+# :latest); Cloud Run builds its own from the tag's source (`san_vpn
+# cloudrun deploy`). A tag with a "-" (v0.2.0-rc1) becomes a prerelease, and
+# does not move :latest.
 #
 # The Android app (job "android") is built and signed here too, and attached
 # to the same release as san_vpn-android.apk. It needs four repository
@@ -39,6 +42,14 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # For the Windows app's frontend (desktop/frontend), which build.sh
+      # builds: its packages want Node 22.22 or 24.15 and up.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
       - name: Vet, test and build
         env:
           SAN_VPN_VERSION: ${{ github.ref_name }}
@@ -50,6 +61,7 @@ jobs:
           cp bin/san_vpn.exe dist/san_vpn-windows-amd64.exe
           cp bin/san_vpn dist/san_vpn-linux-amd64
           cp bin/san_vpn-linux-arm64 bin/san_vpn-linux-arm dist/
+          cp bin/san_vpn-desktop.exe dist/san_vpn-desktop-windows-amd64.exe
           # The Windows binary embeds wintun.dll; its license travels with it.
           cp internal/osnet/wintun/LICENSE.txt dist/wintun-LICENSE.txt
           (cd dist && sha256sum -- * > SHA256SUMS)
@@ -84,6 +96,7 @@ jobs:
           One file per OS. Setup is in the [README](https://github.com/$REPO/blob/$TAG/README.md).
 
           - **Windows**: \`san_vpn-windows-amd64.exe\`. Wintun is built in; \`up\` writes \`wintun.dll\` next to the exe.
+          - **Windows app**: \`san_vpn-desktop-windows-amd64.exe\`, a window that joins this machine and connects it, beside the CLI and sharing its networks. It asks for administrator rights when it opens, and closing it disconnects. It is unsigned, so Windows names an unknown publisher. It needs WebView2, which Windows 10 and 11 have.
           - **Linux**: \`san_vpn-linux-amd64\`, then \`chmod +x\`.
           - **Raspberry Pi**: \`san_vpn-linux-arm64\` when \`uname -m\` says \`aarch64\`, \`san_vpn-linux-arm\` when it says \`armv6l\` or \`armv7l\`; then \`chmod +x\`.
           - Check downloads against \`SHA256SUMS\`.

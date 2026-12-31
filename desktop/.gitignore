@@ -1,0 +1,13 @@
+# Builds.
+/bin/
+/desktop.exe
+/san_vpn-desktop*.exe
+# `wails3 generate syso` output: the icon, manifest and version info, made
+# fresh for each build from build/windows.
+*.syso
+.task/
+frontend/node_modules/
+# The built frontend, except the placeholder go:embed needs on a fresh
+# clone; public/.gitkeep puts it back on every build.
+frontend/dist/*
+!frontend/dist/.gitkeep

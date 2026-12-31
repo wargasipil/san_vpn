@@ -75,6 +75,33 @@ git tag -a v0.2.0 -m "san_vpn v0.2.0"
 git push origin v0.2.0
 ```
 
+## Windows app
+
+A Windows member can use San VPN as a window instead of a terminal: paste an
+invite to join, connect with one button, see the other members, and switch
+between this machine's networks. It is one exe with nothing to install, in
+each release beside the CLI. It needs WebView2, which Windows 10 and 11 have.
+
+```powershell
+Invoke-WebRequest -OutFile san_vpn-desktop.exe https://github.com/wargasipil/san_vpn/releases/latest/download/san_vpn-desktop-windows-amd64.exe
+```
+
+- **It asks for administrator rights when it opens** (one UAC prompt),
+  because it makes the tunnel itself. The exe is not signed, so the prompt
+  names an unknown publisher.
+- **Closing the window disconnects.** There is no service and no tray icon.
+  For a machine that should connect at boot, use the CLI's
+  [service](#run-a-member-as-a-service).
+- **It shares networks with the CLI.** Both keep memberships in
+  `C:\ProgramData\san_vpn`, so a network joined in one shows in the other.
+  One tunnel at a time: `san_vpn up` refuses while the app is connected, and
+  the app refuses while `up` or the service runs.
+- **The CLI stays.** The relay, invites, setup, Cloud Run and services are the
+  CLI's; the app is for members only. It does not update itself: Check for
+  update opens the release page.
+
+How it is built: [`desktop/README.md`](desktop/README.md).
+
 ## Build
 
 ```powershell
@@ -85,6 +112,15 @@ bash build.sh       # Linux: the same
 Both also build `bin/san_vpn-linux-arm64` and `bin/san_vpn-linux-arm` for
 Linux on ARM, such as a Raspberry Pi. The 32-bit one targets ARMv6, so it runs
 on every Pi, the Pi 1 and Zero included.
+
+Both check and build the Windows app too, as `bin/san_vpn-desktop.exe`, on
+Windows and on Linux alike: `go vet` and `go test` in `desktop/`, a check that
+the frontend's committed bindings are current, the frontend's `npm ci`,
+typecheck, tests and build, then the exe with its manifest, icon and version.
+So they need Node (24) besides Go. `wails3` is built into a temp folder at the
+version `desktop/go.mod` pins, so it needs no install.
+
+`SAN_VPN_BIN=<dir>` builds into another folder than `bin/`.
 
 The Windows binary embeds `wintun.dll` (the tunnel driver from
 [wintun.net](https://www.wintun.net)). The build script downloads it once into
